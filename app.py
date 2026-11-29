@@ -620,7 +620,32 @@ def yf_sym(t):
         b, c = m.group(1).upper().replace("/", "-").replace(" ", "-"), m.group(2).upper()
         if c in ("CH", "C1", "C2"): return b + (".SS" if b.startswith(("6", "9")) else ".SZ")
         return (b.zfill(4) if c == "HK" and b.isdigit() else b) + BBG[c]
+    if t.endswith("*"): return t[:-1].upper().replace("&", "") + ".MX"  # México (WALMEX* -> WALMEX.MX)
+    if t.isdigit():  # código numérico sem bolsa (Vanguard: 2330, 700, 005930): usa o símbolo já resolvido, se existir
+        m = (_fund_disk()["d"].get("@" + t) or {}).get("sym")
+        if m: return m
     return t.upper().replace("/", "-").replace(" ", "-")
+
+def num_cands(t):
+    """Símbolos possíveis para um código numérico sem bolsa, por ordem de probabilidade."""
+    n = len(t)
+    if n <= 3: return [t.zfill(4) + ".HK"]
+    if n == 4: return [t + ".T", t + ".TW", t + ".HK"]
+    if n == 5: return [t + ".HK"]
+    if t.startswith("6"): return [t + ".SS", t + ".KS"]
+    if t.startswith("3"): return [t + ".SZ", t + ".KQ", t + ".KS"]
+    return [t + ".KS", t + ".KQ", t + ".SZ", t + ".SS"]
+
+def resolve_codes(tks):
+    """Descobre a bolsa de cada código numérico experimentando os candidatos no stockanalysis; o resultado fica guardado de vez."""
+    box = _fund_disk(); todo = sorted({str(t) for t in tks if str(t).isdigit() and "@" + str(t) not in box["d"]})
+    def one(t):
+        for c in num_cands(t):
+            if _sa_profile(c).get("sector") or _sa_profile(c).get("country"): return t, c
+        return t, None
+    if todo:
+        with cf.ThreadPoolExecutor(2) as ex: res = [r for r in ex.map(one, todo) if r[1]]
+        _fund_disk_save({"@" + t: {"sym": c} for t, c in res})
 
 def need_syms(fu, limit=80):
     """Holdings de um ficheiro a que falta setor ou país: {ticker: símbolo Yahoo}, só as maiores por peso (para não fazer centenas de pedidos)."""
@@ -729,7 +754,7 @@ def fund_all(syms, force=False):
     yfail = []
     def job(sym):
         r = {}
-        for k in range(1 if ((_fund_disk()["d"].get(sym) or {}).get("sector") or len(yfail) >= 3) else 3):  # com cópia guardada, ou se o Yahoo já falhou várias vezes seguidas, só se tenta uma vez
+        for k in range(0 if len(yfail) >= 8 else 1 if ((_fund_disk()["d"].get(sym) or {}).get("sector") or len(yfail) >= 3) else 3):  # com cópia guardada, ou se o Yahoo já falhou várias vezes seguidas, só se tenta uma vez
             r = _fund1(sym)
             if r: yfail.clear(); break
             time.sleep(2.0 * (k + 1)) if k < 2 and len(yfail) < 3 else None
@@ -1083,6 +1108,13 @@ def aggregate(L, meta, key, estimate):
             if estimate and tot: 
                 for k, v in d_.items(): out[k] = out.get(k, 0) + l["v"] * v / tot
             else: out["Não detalhado (resto do ETF)"] = out.get("Não detalhado (resto do ETF)", 0) + l["v"]
+    if estimate:  # holdings ainda sem dados: repartidas pela distribuição das que já têm dados (por ETF)
+        for via, d_ in tops.items():
+            sd = d_.get("Sem dados", 0.0); rest = {k: v for k, v in d_.items() if k != "Sem dados"}; tt = sum(rest.values())
+            if sd and tt:
+                out["Sem dados"] = out.get("Sem dados", 0) - sd
+                for k, v in rest.items(): out[k] = out.get(k, 0) + sd * v / tt
+        if abs(out.get("Sem dados", 0)) < 1e-9: out.pop("Sem dados", None)
     for k, (v, sc) in meta.items():
         if k in sec_etf:
             ss = sum(sc.values()) or 1
@@ -1601,10 +1633,13 @@ with t_exp:
         pies_e = [p for p in S["pies"] if p in set(dfa["Pie"])]; c1, c2 = st.columns([3, 2])
         pick = c1.pills("Pie", ["Todas"] + pies_e, default="Todas", key="exp_pie", label_visibility="collapsed")or "Todas"
         est = c2.toggle("Estimar o resto de cada ETF pelas maiores posições", value=False, key="exp_est")
+        lim = st.select_slider("Holdings a completar por ETF (as maiores por peso; o que já foi obtido fica guardado)", options=[80, 150, 300, 500, 1000], value=150, key="hold_n")
         sy_dir = {S["ymap"].get(t, t) for t in dfa["Ativo"]}; Fq = fund_all(tuple(sorted(sy_dir)))
         LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, Fq.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
         hs = {x[0] for lt in LT.values() if lt.get("full") is None for x in lt["top"]}
-        hs |= {y for lt in LT.values() if lt.get("full") is not None for y in need_syms(lt["full"]).values()}  # ficheiros só com ticker e peso: setor, país e moeda obtêm-se pelo ticker
+        with st.spinner("A identificar as holdings dos ETFs (a primeira vez demora; fica guardado)..."):
+            resolve_codes([t for lt in LT.values() if lt.get("full") is not None for t in need_syms(lt["full"], lim)])  # códigos numéricos sem bolsa (2330, 700, 005930...)
+            hs |= {y for lt in LT.values() if lt.get("full") is not None for y in need_syms(lt["full"], lim).values() if not y.isdigit()}  # ficheiros só com ticker e peso: setor, país e moeda obtêm-se pelo ticker
         with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."): F = _manual(fund_all(tuple(sorted(sy_dir | hs))))
         n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
         (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
@@ -1629,7 +1664,7 @@ with t_exp:
                         if cv_:
                             if min(cv_.values()) < 0.5:  # ficheiro só com ticker e peso: completo pelo ticker (Yahoo > guardado > stockanalysis)
                                 w_ok = float(full_.loc[[bool(F.get(yf_sym(t_) or "") and (F.get(yf_sym(t_)) or {}).get("sector")) for t_ in full_["ticker"]], "w"].sum()) / (float(full_["w"].sum()) or 1)
-                                st.caption(f"O ficheiro só traz {', '.join(fi_.get('hdr') or [])}: setor, país e moeda são completados automaticamente pelo ticker (cobertura atual: {w_ok:.0%} do peso). Os tickers no formato Bloomberg (IONQ US, 6701 JP, IFX GR) são convertidos para símbolos do Yahoo.")
+                                st.caption(f"O ficheiro só traz {', '.join(fi_.get('hdr') or [])}: setor, país e moeda são completados automaticamente pelo ticker (cobertura atual: {w_ok:.0%} do peso; completo as {lim} maiores holdings, aumenta no seletor acima para ir mais longe, ou liga a estimação para repartir o resto). Tickers Bloomberg (IONQ US, 6701 JP) e códigos sem bolsa (2330, 700, 005930, WALMEX*) são convertidos para símbolos do Yahoo.")
                             else: st.caption(f"Cobertura no ficheiro: setor {cv_.get('sector', 0):.0%} · país {cv_.get('country', 0):.0%} · moeda {cv_.get('currency', 0):.0%}")
                     else: st.markdown(f"**{tk}** · ⚠️ só as maiores posições" + (" (ETF americano como proxy)" if (lt_ or {}).get("proxy") else "") + (f" · link falhou: {fi_['erro']}" if fi_.get("erro") else " · sem link nem ficheiro"))
                     c_l, c_f = st.columns(2); cur_ = S["etfsrc"][tk] if tk in S["etfsrc"] else ISH_DEF.get(tk, "")
