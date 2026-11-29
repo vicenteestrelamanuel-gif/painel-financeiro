@@ -603,6 +603,70 @@ AXES = ["Crescimento", "Valorização", "Dividendos", "Solidez financeira", "Mom
 lin = lambda x, lo, hi: float(min(1.0, max(0.0, (x - lo) / (hi - lo))) * 100)
 isn = lambda x: isinstance(x, (int, float)) and x == x and abs(x) != float("inf")
 
+# ---- fontes alternativas ao Yahoo para setor / indústria / país / moeda das ações
+NSEC = {"Technology": "Technology", "Health Care": "Healthcare", "Finance": "Financial Services", "Consumer Discretionary": "Consumer Cyclical", "Consumer Staples": "Consumer Defensive", "Industrials": "Industrials",
+        "Energy": "Energy", "Utilities": "Utilities", "Real Estate": "Real Estate", "Telecommunications": "Communication Services", "Basic Materials": "Basic Materials"}  # setores da Nasdaq -> nomes do Yahoo
+SUFX = {"L": ("United Kingdom", "GBP"), "DE": ("Germany", "EUR"), "F": ("Germany", "EUR"), "PA": ("France", "EUR"), "AS": ("Netherlands", "EUR"), "MI": ("Italy", "EUR"), "MC": ("Spain", "EUR"), "LS": ("Portugal", "EUR"), "SW": ("Switzerland", "CHF"),
+        "TO": ("Canada", "CAD"), "V": ("Canada", "CAD"), "HK": ("Hong Kong", "HKD"), "T": ("Japan", "JPY"), "AX": ("Australia", "AUD"), "ST": ("Sweden", "SEK"), "CO": ("Denmark", "DKK"), "OL": ("Norway", "NOK"), "HE": ("Finland", "EUR"),
+        "BR": ("Belgium", "EUR"), "VI": ("Austria", "EUR"), "IR": ("Ireland", "EUR"), "KS": ("South Korea", "KRW"), "TW": ("Taiwan", "TWD"), "SS": ("China", "CNY"), "SZ": ("China", "CNY"), "SA": ("Brazil", "BRL"), "NS": ("India", "INR"), "BO": ("India", "INR"), "MX": ("Mexico", "MXN")}
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _nasdaq_table():
+    """Tabela pública da Nasdaq com setor, indústria e país de todas as ações cotadas nos EUA (um só pedido). Falhas não ficam em cache."""
+    r = requests.get("https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true", timeout=30,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "application/json, text/plain, */*", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"})
+    r.raise_for_status(); dd = r.json().get("data") or {}; rows = dd.get("rows") or (dd.get("table") or {}).get("rows") or []; out = {}
+    for x in rows:
+        sy = str(x.get("symbol") or "").strip().upper().replace("/", "-").replace("^", "-")
+        if sy: out[sy] = {"sector": NSEC.get((x.get("sector") or "").strip()), "industry": (x.get("industry") or "").strip() or None, "country": (x.get("country") or "").strip() or None, "currency": "USD"}
+    if len(out) < 500: raise ValueError("tabela da Nasdaq vazia")
+    return out
+
+@st.cache_resource
+def _fund_disk():
+    """Cópia permanente (base de dados ou ficheiro) dos dados já obtidos: o que o Yahoo deu uma vez nunca mais se perde."""
+    d = {}
+    try:
+        if has("TURSO_URL"): rows = turso("SELECT v FROM kv WHERE k='fundcache'"); d = json.loads(rows[0][0]["value"]) if rows else {}
+        elif os.path.exists("fundcache.json"): d = json.load(open("fundcache.json"))
+    except Exception: d = {}
+    return {"d": d}
+
+def _fund_disk_save(upd):
+    box = _fund_disk(); new = {k: v for k, v in upd.items() if box["d"].get(k) != v}
+    if not new: return
+    box["d"].update(new); s_ = json.dumps(box["d"], ensure_ascii=False)
+    try:
+        if has("TURSO_URL"): turso("INSERT INTO kv(k,v) VALUES('fundcache',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (s_,))
+        else: open("fundcache.json", "w").write(s_)
+    except Exception: pass
+
+def _fund_fb(sym):
+    """Dados de reserva de um símbolo (sem Yahoo): cópia guardada, depois tabela da Nasdaq. Devolve (dict, origem)."""
+    sv = (_fund_disk()["d"].get(sym) or {}); nq = {}
+    if "." not in sym:
+        try: nq = _nasdaq_table().get(sym.upper(), {})
+        except Exception: nq = {}
+    keys = ("quoteType", "sector", "industry", "country", "currency", "longName")
+    fb = {k: sv.get(k) or nq.get(k) for k in keys if sv.get(k) or nq.get(k)}
+    if fb and not fb.get("quoteType") and nq: fb["quoteType"] = "EQUITY"
+    return fb, ("Nasdaq" if nq and not sv.get("sector") else "guardado" if sv else None)
+
+def _fund_merge(sym, r):
+    """Junta o Yahoo (se respondeu) com as reservas. Devolve (dados, para_guardar)."""
+    fb, org = _fund_fb(sym)
+    if r:
+        r = dict(r); r["org"] = "Yahoo"
+        for k in ("sector", "industry", "country", "currency"):
+            if not r.get(k) and fb.get(k): r[k] = fb[k]; r["org"] = "Yahoo+" + (org or "reserva")
+        if r.get("quoteType") == "EQUITY" and "." in sym:
+            suf = SUFX.get(sym.rsplit(".", 1)[1].upper())
+            if suf: r["country"] = r.get("country") or suf[0]; r["currency"] = r.get("currency") or suf[1]
+        keep = {k: r[k] for k in ("quoteType", "sector", "industry", "country", "currency", "longName") if r.get(k)} if (r.get("sector") or r.get("quoteType") in ("ETF", "MUTUALFUND")) else None
+        return r, keep
+    if fb.get("sector") or fb.get("country"): return {**fb, "fallback": True, "org": org or "reserva"}, None
+    return {}, None
+
 def _fund1(sym):
     """Fundamentais de um ativo no Yahoo. Devolve {} se o Yahoo não responder (sem 'quoteType' = falhou)."""
     try:
@@ -634,18 +698,25 @@ def _fund_store(): return {}  # símbolo -> (hora, dados); os sucessos ficam gua
 
 def fund_all(syms, force=False):
     store = _fund_store(); now = time.time()
-    incompleto = lambda d: bool(d) and d.get("quoteType") == "EQUITY" and not (d.get("sector") and d.get("country"))  # ação sem setor/país: o Yahoo respondeu a meio
+    incompleto = lambda d: bool(d) and (bool(d.get("fallback")) or (d.get("quoteType") == "EQUITY" and not (d.get("sector") and d.get("country"))))  # ação sem setor/país: o Yahoo respondeu a meio
     stale = lambda x: (force and (not (store.get(x) or (0, {}))[1] or incompleto(store[x][1]))) or x not in store or now - store[x][0] > (21600 if store[x][1] and not incompleto(store[x][1]) else 600) or (bool(store[x][1]) and "country" not in store[x][1])
     todo = [x for x in syms if stale(x)]
     def job(sym):
-        for k in range(3):
+        r = {}
+        for k in range(1 if (_fund_fb(sym)[0].get("sector")) else 3):  # com reserva à mão, o Yahoo só é tentado uma vez
             r = _fund1(sym)
-            if r: return r
+            if r: break
             time.sleep(2.0 * (k + 1))
-        return {}
+        return _fund_merge(sym, r)
     if todo:
+        upd = {}; _fund_disk()
+        try: _nasdaq_table()  # aquece a tabela da Nasdaq no fio principal (os pedidos seguintes correm em paralelo)
+        except Exception: pass
         with cf.ThreadPoolExecutor(2) as ex:
-            for sy, r in zip(todo, ex.map(job, todo)): store[sy] = (now, r)
+            for sy, (r, keep) in zip(todo, ex.map(job, todo)):
+                store[sy] = (now, r)
+                if keep: upd[sy] = keep
+        _fund_disk_save(upd)
     return {x: (store.get(x) or (0, {}))[1] for x in syms}
 
 @st.cache_data(ttl=3600)
@@ -661,7 +732,7 @@ def radar_scores(sub, F, H, LT=None):
     """Pontuação 0-100 por eixo. Média ponderada pelo valor de cada posição, só com as posições que têm dados; devolve também a cobertura (% do valor com dados)."""
     V = sub["Valor €"].astype(float).values; w = V / V.sum() if V.sum() else V; rows = []
     for (_, r), wi in zip(sub.iterrows(), w):
-        sy = S["ymap"].get(r["Ativo"], r["Ativo"]); f = F.get(sy) or {}; has = bool(f.get("quoteType")); eq = f.get("quoteType") == "EQUITY"
+        sy = S["ymap"].get(r["Ativo"], r["Ativo"]); f = F.get(sy) or {}; has = bool(f.get("quoteType")) and not f.get("fallback"); eq = f.get("quoteType") == "EQUITY" and not f.get("fallback")
         px = H[sy].dropna() if sy in H.columns else pd.Series(dtype=float); o = dict(Ativo=r["Ativo"], w=wi, setor=f.get("sector") or ("ETF" if f.get("quoteType") == "ETF" else "Outro"))
         gs = [(min(max(f[k], -.5), 1.0), q) for k, q in (("revenueGrowth", .6), ("earningsGrowth", .4)) if isn(f.get(k))]  # receita pesa 60 %, lucros 40 %
         o["gr"] = sum(a * q for a, q in gs) / sum(q for _, q in gs) if gs else None; o["s_cr"] = lin(o["gr"], -.10, .30) if gs else None
@@ -1443,7 +1514,7 @@ with t_rad:
         pies_r = [p for p in S["pies"] if p in set(dfa["Pie"])]; pick = st.pills("Pie", ["Todas"] + pies_r, default="Todas", key="rad_pie", label_visibility="collapsed") or "Todas"
         syms = tuple(sorted({S["ymap"].get(t, t) for t in dfa["Ativo"]}))
         with st.spinner("A recolher fundamentais e histórico de preços (a primeira vez demora)..."): F = _manual(fund_all(syms)); H = closes1y(syms)
-        n_ok = sum(1 for v in F.values() if v.get("quoteType")); c_a, c_b = st.columns([4, 1])
+        n_ok = sum(1 for v in F.values() if v.get("quoteType") and not v.get("fallback")); c_a, c_b = st.columns([4, 1])
         (c_a.warning if n_ok < len(syms) * 0.6 else c_a.caption)(f"Fundamentais obtidos para {n_ok} de {len(syms)} ativos." + ("" if n_ok >= len(syms) * 0.6 else " O Yahoo não respondeu aos restantes (costuma limitar pedidos); os eixos sem dados ficam a 0. Espera uns minutos e tenta de novo."))
         if c_b.button("🔁 Tentar de novo", key="rad_retry"): F = fund_all(syms, force=True); st.rerun()
         LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, F.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
@@ -1506,6 +1577,10 @@ with t_exp:
         n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
         (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
         if c_b.button("🔁 Tentar de novo", key="exp_retry"): fund_all(tuple(sorted(sy_dir | hs)), force=True); st.rerun()
+        _o = {}
+        for k_ in sy_dir:
+            o_ = (F.get(k_) or {}).get("org") or ("manual" if (F.get(k_) or {}).get("sector") else "sem dados"); _o[o_] = _o.get(o_, 0) + 1
+        st.caption("Origem do setor/país das ações: " + " · ".join(f"{k} {v}" for k, v in sorted(_o.items())) + ". (Yahoo > cópia guardada > tabela da Nasdaq > ficheiros dos ETFs > o que escreveres à mão.)")
         etf_list = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and isetf(tk, Fq.get(S["ymap"].get(tk, tk)))]
         if True:
             with st.expander("📂 Holdings completas dos ETFs · fonte e ficheiros", expanded=any((LT.get(t) or {}).get("full") is None for t in etf_list)):
