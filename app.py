@@ -606,8 +606,20 @@ isn = lambda x: isinstance(x, (int, float)) and x == x and abs(x) != float("inf"
 def _fund1(sym):
     """Fundamentais de um ativo no Yahoo. Devolve {} se o Yahoo não responder (sem 'quoteType' = falhou)."""
     try:
-        t = yf.Ticker(sym); i = t.info or {}
+        t = yf.Ticker(sym)
+        try: i = t.info or {}
+        except Exception: i = {}
+        if not i.get("quoteType"):  # .info falhou (limite de pedidos): tenta o mínimo por outras vias (tipo e moeda pelo histórico, setor/indústria pela pesquisa)
+            try:
+                md = t.get_history_metadata() or {}; qt = md.get("instrumentType")
+                if qt: i = {"quoteType": {"MUTUALFUND": "MUTUALFUND", "ETF": "ETF"}.get(qt, qt), "currency": md.get("currency"), "longName": md.get("longName") or md.get("shortName")}
+            except Exception: pass
         if not i.get("quoteType"): return {}
+        if i.get("quoteType") == "EQUITY" and not (i.get("sector") and i.get("country")):
+            try:
+                q = next((x for x in (yf.Search(sym, max_results=5, news_count=0).quotes or []) if str(x.get("symbol", "")).upper() == sym.upper()), {})
+                i = {**i, "sector": i.get("sector") or q.get("sector") or q.get("sectorDisp"), "industry": i.get("industry") or q.get("industry") or q.get("industryDisp")}
+            except Exception: pass
         out = {k: i.get(k) for k in ("quoteType", "sector", "industry", "country", "currency", "longName", "revenueGrowth", "earningsGrowth", "forwardPE", "trailingPE", "debtToEquity", "currentRatio")}
         try:
             dv = t.dividends; dv.index = dv.index.tz_localize(None)
@@ -622,16 +634,17 @@ def _fund_store(): return {}  # símbolo -> (hora, dados); os sucessos ficam gua
 
 def fund_all(syms, force=False):
     store = _fund_store(); now = time.time()
-    stale = lambda x: (force and not (store.get(x) or (0, {}))[1]) or x not in store or now - store[x][0] > (21600 if store[x][1] else 600) or (bool(store[x][1]) and "country" not in store[x][1])
+    incompleto = lambda d: bool(d) and d.get("quoteType") == "EQUITY" and not (d.get("sector") and d.get("country"))  # ação sem setor/país: o Yahoo respondeu a meio
+    stale = lambda x: (force and (not (store.get(x) or (0, {}))[1] or incompleto(store[x][1]))) or x not in store or now - store[x][0] > (21600 if store[x][1] and not incompleto(store[x][1]) else 600) or (bool(store[x][1]) and "country" not in store[x][1])
     todo = [x for x in syms if stale(x)]
     def job(sym):
-        for k in range(2):
+        for k in range(3):
             r = _fund1(sym)
             if r: return r
-            time.sleep(1.5)
+            time.sleep(2.0 * (k + 1))
         return {}
     if todo:
-        with cf.ThreadPoolExecutor(3) as ex:
+        with cf.ThreadPoolExecutor(2) as ex:
             for sy, r in zip(todo, ex.map(job, todo)): store[sy] = (now, r)
     return {x: (store.get(x) or (0, {}))[1] for x in syms}
 
@@ -698,33 +711,8 @@ def _blues(d):
         x = min(max(float(v) / mx, 0.0), 1.0) if v == v else 0.0
         return f"background-color: rgb({int(247 - x * 239)},{int(251 - x * 170)},{int(255 - x * 99)}); color: {'white' if x > 0.6 else 'black'}"
     return d.apply(lambda col: col.map(c))
-def _tkey(x):
-    """Chave comparável entre símbolos do Yahoo (ASML.AS, BRK-B, 0700.HK) e tickers das listas da iShares (ASML, BRKB, 700)."""
-    k = re.sub(r"[^A-Z0-9]", "", str(x or "").upper().split(".")[0].replace("-", ""))
-    return k.lstrip("0") if k.isdigit() else k
-
-def ref_lookup():
-    """Setor, país e moeda por ticker, tirados das listas completas da iShares (MSCI World, EM IMI e S&P 500 IT). Serve quando o Yahoo não responde."""
-    out = {}
-    for tk in ("EUNL", "IS3N", "QDVE"):
-        es = S.get("etfsrc", {}); df = None
-        try: df = _ish_fetch(ish_csv_url(es[tk] if tk in es else ISH_DEF[tk]))["df"]
-        except Exception:
-            sv = hold_get(tk); df = sv["df"] if sv else None
-        if df is None: continue
-        for t_, n_, w_, sc_, co_, cu_ in df.itertuples(index=False, name=None):
-            k = _tkey(t_)
-            if k and sc_ and k not in out: out[k] = (sc_, co_, cu_)
-    return out
-
 def _manual(F):
-    """Completa o que o Yahoo não deu: 1) lista da iShares por ticker, 2) dados escritos à mão (que mandam sempre)."""
-    falta = [sy for sy, v in F.items() if not (v or {}).get("sector") and sy not in LOOK and sy not in ISH_DEF]
-    if falta:
-        ref = ref_lookup()
-        for sy in falta:
-            r = ref.get(_tkey(sy))
-            if r: F[sy] = {**(F.get(sy) or {}), **{k: v for k, v in dict(sector=r[0], industry=f"{r[0]} (só setor)", country=r[1], currency=r[2], via_ref=True).items() if v}}
+    """Dados escritos à mão (setor, indústria, país, moeda) por cima dos do Yahoo; servem quando o Yahoo não responde."""
     for tk, m in S.get("fundman", {}).items():
         sy = S["ymap"].get(tk, tk)
         if sy in F: F[sy] = {**(F[sy] or {}), **{k: v for k, v in m.items() if v}}
@@ -732,19 +720,28 @@ def _manual(F):
 SEC_MAP = {"realestate": "Real Estate", "consumer_cyclical": "Consumer Cyclical", "basic_materials": "Basic Materials", "consumer_defensive": "Consumer Defensive", "technology": "Technology", "communication_services": "Communication Services",
            "financial_services": "Financial Services", "utilities": "Utilities", "industrials": "Industrials", "energy": "Energy", "healthcare": "Healthcare"}
 
-@st.cache_data(ttl=86400)
-def etf_comp(sym):
-    try:
-        fd = yf.Ticker(sym).funds_data; th = fd.top_holdings; top = []
+@st.cache_data(ttl=86400, show_spinner=False)
+def _etf_comp_ok(sym):
+    """Só guarda em cache quando há dados: se levantar erro, a cache não regista e tenta-se de novo na vez seguinte."""
+    fd = yf.Ticker(sym).funds_data; th = fd.top_holdings; top = []
+    if True:
         if th is not None and len(th):
             for idx, row in th.iterrows():
                 w = next((row[c] for c in th.columns if "percent" in str(c).lower() or "weight" in str(c).lower()), None); nm = next((row[c] for c in th.columns if "name" in str(c).lower()), "")
                 if isn(w): top.append((str(idx), str(nm), float(w)))
         if top and sum(x[2] for x in top) > 1.5: top = [(a, b, c / 100) for a, b, c in top]
         sw = {SEC_MAP.get(k, str(k).replace("_", " ").title()): float(v) for k, v in (fd.sector_weightings or {}).items() if isn(v) and v > 0}
+        if not top and not sw: raise ValueError("sem composição")
         return dict(top=top, sectors=sw)
-    except Exception:
-        return None
+
+@st.cache_resource
+def _etf_neg(): return {}  # símbolo -> hora da última falha; evita martelar o Yahoo, mas só durante 10 minutos
+
+def etf_comp(sym):
+    neg = _etf_neg()
+    if time.time() - neg.get(sym, 0) < 600: return None
+    try: return _etf_comp_ok(sym)
+    except Exception: neg[sym] = time.time(); return None
 
 # ---- holdings completas dos ETFs: CSV oficial da iShares (ao vivo) ou ficheiro carregado; fica uma cópia guardada na base de dados
 ISH_DEF = {"EUNL": "https://www.ishares.com/uk/individual/en/products/251882/ishares-msci-world-ucits-etf",
@@ -845,18 +842,31 @@ def hold_put(tk, df, date, origem, hdr=None, cov=None):
     _hold_read.clear()
 
 @st.cache_data(ttl=43200, show_spinner=False)
-def _ish_fetch(url):
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "text/csv,*/*;q=0.8", "Accept-Language": "en-GB,en;q=0.9"}, timeout=30)
-    r.raise_for_status(); p = parse_holdings(_grid(r.content))
-    if not p: raise ValueError("a resposta não tem a tabela de holdings")  # as exceções não ficam em cache: tenta de novo na vez seguinte
-    return p
+def _ish_fetch(url, tk=""):
+    """Descarrega o CSV da iShares. Abre primeiro a página do ETF (para receber cookies) e tenta duas variantes do link; as exceções não ficam em cache."""
+    hd = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "text/csv,text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-GB,en;q=0.9"}
+    page = url.split("/1506575576011.ajax")[0] if "/1506575576011.ajax" in url else None
+    cands = [url] + ([re.sub(r"fileName=[^&]*", f"fileName={tk}_holdings", url)] if tk and "fileName=" in url else []); erro = "sem resposta"
+    ses = requests.Session(); ses.headers.update(hd)
+    if page:
+        try: ses.get(page + "?switchLocale=y&siteEntryPassthrough=true", timeout=20)  # aceita o aviso de investidor e guarda os cookies
+        except Exception: pass
+    for u in cands:
+        try:
+            r = ses.get(u, timeout=30, headers={"Referer": page or u})
+            if r.status_code != 200: erro = f"HTTP {r.status_code}"; continue
+            p = parse_holdings(_grid(r.content))
+            if p: return p
+            erro = "a resposta não é o CSV de holdings (a iShares devolveu uma página)" if r.content[:200].lstrip().lower().startswith((b"<!doc", b"<html")) else "a resposta não tem a tabela de holdings"
+        except Exception as e: erro = str(e)[:120]
+    raise ValueError(erro)
 
 def etf_full(tk):
     """Todas as holdings de um ETF: link da iShares ao vivo > cópia guardada (último CSV obtido ou ficheiro carregado). Devolve (DataFrame ou None, info)."""
     es = S.setdefault("etfsrc", {}); url = ish_csv_url(es[tk] if tk in es else ISH_DEF.get(tk)); sv = hold_get(tk); err = None
     if url:
         try:
-            p = _ish_fetch(url); tried = st.session_state.setdefault("_hold_tried", set())
+            p = _ish_fetch(url, tk); tried = st.session_state.setdefault("_hold_tried", set())
             if (not sv or sv.get("date") != p["date"] or sv.get("origem") != "iShares") and (tk, p["date"]) not in tried:
                 tried.add((tk, p["date"]))
                 try: hold_put(tk, p["df"], p["date"], "iShares", p.get("hdr"), p.get("cov"))
@@ -931,9 +941,18 @@ DIMS = [("Setor", "sector", "#6D5BF7"), ("Indústria", "industry", "#0FB5A6"), (
 
 def exposure_lines(sub, F, LT):
     """Uma linha por holding com valor em € e atributos. Os ETFs são abertos nas suas maiores posições; o resto fica numa linha à parte."""
-    L, meta = [], {}
+    L, meta = [], {}; fb = {}  # reserva: setor/país/moeda de cada empresa tirados dos ficheiros completos dos ETFs (chave = ticker sem sufixo da bolsa)
+    for lt_ in LT.values():
+        if lt_.get("full") is not None:
+            for t_, _n, _w, sc_, co_, cu_ in lt_["full"].itertuples(index=False, name=None):
+                if t_ and (sc_ or co_): fb.setdefault(str(t_).upper().split(".")[0], dict(sector=sc_, country=co_, currency=cu_))
+    def fill(g, sy_):
+        g = dict(g or {}); b = fb.get(str(sy_).upper().split(".")[0]) or {}
+        for k in ("sector", "country", "currency"):
+            if not g.get(k) and b.get(k): g[k] = b[k]
+        return g
     for _, r in sub.iterrows():
-        tk, v = r["Ativo"], float(r["Valor €"]); sy = S["ymap"].get(tk, tk); f = F.get(sy) or {}; lt = LT.get(tk)
+        tk, v = r["Ativo"], float(r["Valor €"]); sy = S["ymap"].get(tk, tk); f = fill(F.get(sy), sy) if tk not in LT and tk not in ASSET_OVR else (F.get(sy) or {}); lt = LT.get(tk)
         att = lambda g: dict(sector=g.get("sector"), industry=g.get("industry"), country=g.get("country"), currency=("GBP" if g.get("currency") == "GBp" else g.get("currency")))
         if lt and lt.get("full") is not None:  # lista completa do ETF: setor, país e moeda vêm do próprio ficheiro
             fu = lt["full"]; tw = float(fu["w"].sum()); meta[tk] = (meta.get(tk, (0.0, {}))[0] + v, {})
@@ -941,7 +960,7 @@ def exposure_lines(sub, F, LT):
             if tw < 0.99: L.append(dict(Holding=f"Resto de {tk}", Via=tk, v=v * (1 - tw), resto=True, sector=None, industry=None, country=None, currency=None))
         elif lt:
             tw = sum(x[2] for x in lt["top"]); meta[tk] = (meta.get(tk, (0.0, lt["sectors"]))[0] + v, lt["sectors"])
-            for hs, nm, w in lt["top"]: L.append(dict(Holding=nm or hs, Via=tk, v=v * w, **att(F.get(hs) or {})))
+            for hs, nm, w in lt["top"]: L.append(dict(Holding=nm or hs, Via=tk, v=v * w, **att(fill(F.get(hs), hs))))
             if tw < 1: L.append(dict(Holding=f"Resto de {tk}", Via=tk, v=v * (1 - tw), resto=True, sector=None, industry=None, country=None, currency=None))
         elif tk in ASSET_OVR: L.append(dict(Holding=tk, Via="Direta", v=v, **ASSET_OVR[tk]))
         else: L.append(dict(Holding=tk, Via="Direta", v=v, **att(f)))
@@ -1484,8 +1503,8 @@ with t_exp:
         LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, Fq.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
         hs = {x[0] for lt in LT.values() if lt.get("full") is None for x in lt["top"]}
         with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."): F = _manual(fund_all(tuple(sorted(sy_dir | hs))))
-        n_y = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); n_r = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("via_ref")); n_ok = n_y + n_r; c_a, c_b = st.columns([4, 1])
-        (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Setor/país/moeda obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings ({n_y} pelo Yahoo, {n_r} pelas listas da iShares)." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " Os restantes ficam em 'Sem dados': preenche-os na caixa de baixo ou tenta de novo dentro de uns minutos."))
+        n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
+        (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
         if c_b.button("🔁 Tentar de novo", key="exp_retry"): fund_all(tuple(sorted(sy_dir | hs)), force=True); st.rerun()
         etf_list = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and isetf(tk, Fq.get(S["ymap"].get(tk, tk)))]
         if True:
