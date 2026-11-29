@@ -698,8 +698,33 @@ def _blues(d):
         x = min(max(float(v) / mx, 0.0), 1.0) if v == v else 0.0
         return f"background-color: rgb({int(247 - x * 239)},{int(251 - x * 170)},{int(255 - x * 99)}); color: {'white' if x > 0.6 else 'black'}"
     return d.apply(lambda col: col.map(c))
+def _tkey(x):
+    """Chave comparável entre símbolos do Yahoo (ASML.AS, BRK-B, 0700.HK) e tickers das listas da iShares (ASML, BRKB, 700)."""
+    k = re.sub(r"[^A-Z0-9]", "", str(x or "").upper().split(".")[0].replace("-", ""))
+    return k.lstrip("0") if k.isdigit() else k
+
+def ref_lookup():
+    """Setor, país e moeda por ticker, tirados das listas completas da iShares (MSCI World, EM IMI e S&P 500 IT). Serve quando o Yahoo não responde."""
+    out = {}
+    for tk in ("EUNL", "IS3N", "QDVE"):
+        es = S.get("etfsrc", {}); df = None
+        try: df = _ish_fetch(ish_csv_url(es[tk] if tk in es else ISH_DEF[tk]))["df"]
+        except Exception:
+            sv = hold_get(tk); df = sv["df"] if sv else None
+        if df is None: continue
+        for t_, n_, w_, sc_, co_, cu_ in df.itertuples(index=False, name=None):
+            k = _tkey(t_)
+            if k and sc_ and k not in out: out[k] = (sc_, co_, cu_)
+    return out
+
 def _manual(F):
-    """Dados escritos à mão (setor, indústria, país, moeda) por cima dos do Yahoo; servem quando o Yahoo não responde."""
+    """Completa o que o Yahoo não deu: 1) lista da iShares por ticker, 2) dados escritos à mão (que mandam sempre)."""
+    falta = [sy for sy, v in F.items() if not (v or {}).get("sector") and sy not in LOOK and sy not in ISH_DEF]
+    if falta:
+        ref = ref_lookup()
+        for sy in falta:
+            r = ref.get(_tkey(sy))
+            if r: F[sy] = {**(F.get(sy) or {}), **{k: v for k, v in dict(sector=r[0], industry=f"{r[0]} (só setor)", country=r[1], currency=r[2], via_ref=True).items() if v}}
     for tk, m in S.get("fundman", {}).items():
         sy = S["ymap"].get(tk, tk)
         if sy in F: F[sy] = {**(F[sy] or {}), **{k: v for k, v in m.items() if v}}
@@ -727,6 +752,15 @@ ISH_DEF = {"EUNL": "https://www.ishares.com/uk/individual/en/products/251882/ish
            "IS3N": "https://www.ishares.com/uk/individual/en/products/264659/ishares-msci-emerging-markets-imi-ucits-etf"}
 SEC_ISH = {"Information Technology": "Technology", "Financials": "Financial Services", "Health Care": "Healthcare", "Consumer Discretionary": "Consumer Cyclical", "Consumer Staples": "Consumer Defensive",
            "Communication": "Communication Services", "Materials": "Basic Materials", "Cash and/or Derivatives": "Caixa e derivados"}  # nomes GICS da iShares -> nomes do Yahoo (os mesmos das ações diretas)
+def _mk(txt):
+    d = {}
+    for part in txt.split("|"):
+        en, *al = [x.strip() for x in part.split(";")]
+        for a in al + [en]: d[a.lower()] = en
+    return d
+# nomes de setores e países noutros idiomas (iShares DE/ES/FR/IT/PT) -> inglês/Yahoo
+SEC_TR = _mk("Technology;information technology;informationstechnologie;tecnología de la información;tecnologia de la información;technologies de l'information;tecnologia dell'informazione;tecnologia da informação;tecnologia da informacao|Financial Services;financials;finanzwesen;finanzen;financieras;finanzas;finance;financières;financiers;finanza;finanziari;financeiro;financeiras|Healthcare;health care;gesundheitswesen;salud;atención sanitaria;santé;sanità;saúde|Consumer Cyclical;consumer discretionary;zyklische konsumgüter;nicht-basiskonsumgüter;konsumgüter zyklisch;consumo discrecional;consommation discrétionnaire;beni di consumo discrezionali;consumo discricionário|Consumer Defensive;consumer staples;basiskonsumgüter;nichtzyklische konsumgüter;consumo básico;productos básicos de consumo;consommation de base;biens de consommation de base;beni di consumo di base;bens de consumo básico|Communication Services;communication;communications;kommunikation;kommunikationsdienste;comunicación;comunicaciones;servicios de comunicación;services de communication;comunicazioni;servizi di comunicazione;comunicações|Basic Materials;materials;grundstoffe;roh-, hilfs- & betriebsstoffe;werkstoffe;materiales;matériaux;materiali;materiais|Industrials;industrie;industriegüter;industriales;industriels;industriali;industriais|Energy;energie;energía;énergie;energia|Utilities;versorger;servicios públicos;services aux collectivités;servizi di pubblica utilità;serviços públicos|Real Estate;immobilien;inmobiliario;inmobiliaria;immobilier;immobiliare;imobiliário|Caixa e derivados;cash and/or derivatives;barmittel und/oder derivate;efectivo y/o derivados;liquidités et/ou produits dérivés;liquidità e/o derivati;numerário e/ou derivados")
+CTRY_TR = _mk("United States;vereinigte staaten;estados unidos;états-unis;stati uniti|United Kingdom;vereinigtes königreich;reino unido;royaume-uni;regno unito|Japan;japón;japon;giappone;japão|France;frankreich;francia;frança|Germany;deutschland;alemania;allemagne;germania;alemanha|Switzerland;schweiz;suiza;suisse;svizzera;suíça|Canada;kanada;canadá|Australia;australien;australie;austrália|Netherlands;niederlande;países bajos;pays-bas;paesi bassi;países baixos|Sweden;schweden;suecia;suède;svezia;suécia|Denmark;dänemark;dinamarca;danemark;danimarca|Spain;spanien;españa;espagne;spagna;espanha|Italy;italien;italia;italie;itália|Hong Kong;hongkong|Singapore;singapur;singapour;singapura|China;chine;cina|South Korea;korea (south);korea (süd);südkorea;corea del sur;corea (sur);corée du sud;corea del sud;coreia do sul|Taiwan;taiwán;taïwan|India;indien;inde;índia|Brazil;brasilien;brasil;brésil;brasile|South Africa;südafrika;sudáfrica;afrique du sud;sudafrica;áfrica do sul|Saudi Arabia;saudi-arabien;arabia saudita;arabie saoudite;arábia saudita|United Arab Emirates;vereinigte arabische emirate;emiratos árabes unidos;émirats arabes unis;emirati arabi uniti;emirados árabes unidos|Mexico;mexiko;méxico;mexique;messico|Indonesia;indonesien;indonésie;indonésia|Thailand;tailandia;thaïlande;thailandia;tailândia|Malaysia;malasia;malaisie;malesia;malásia|Philippines;philippinen;filipinas;filippine|Poland;polen;polonia;pologne;polónia|Turkey;türkei;türkiye;turquía;turquie;turchia;turquia|Ireland;irland;irlanda;irlande|Belgium;belgien;bélgica;belgique;belgio|Austria;österreich;áustria;autriche|Finland;finnland;finlandia;finlande;finlândia|Norway;norwegen;noruega;norvège;norvegia;noruega|Portugal;portugal|New Zealand;neuseeland;nueva zelanda;nouvelle-zélande;nuova zelanda;nova zelândia|Israel;israël;israele|Luxembourg;luxemburg;luxemburgo;lussemburgo|Cayman Islands;kaimaninseln;islas caimán;îles caïmans;isole cayman;ilhas caimão|Greece;griechenland;grecia;grèce;grécia|Hungary;ungarn;hungría;hongrie;ungheria;hungria|Czech Republic;tschechische republik;república checa;république tchèque;repubblica ceca|Qatar;katar;catar|Kuwait;koweït|Egypt;ägypten;egipto;égypte;egitto;egito|Chile;cile|Colombia;kolumbien;colombie;colômbia|Peru;perú;pérou;perù|Russia;russian federation|Vietnam;viêt nam")
 CTRY_FIX = {"Korea (South)": "South Korea", "Russian Federation": "Russia", "Türkiye": "Turkey"}
 HCOLS = ["ticker", "name", "w", "sector", "country", "currency"]
 
@@ -754,49 +788,58 @@ def _num(x):
     try: return float(s)
     except ValueError: return float("nan")
 
+ISO2 = {"US": "United States", "GB": "United Kingdom", "JP": "Japan", "FR": "France", "DE": "Germany", "CH": "Switzerland", "CA": "Canada", "AU": "Australia", "NL": "Netherlands", "SE": "Sweden", "DK": "Denmark", "ES": "Spain", "IT": "Italy", "HK": "Hong Kong", "SG": "Singapore", "CN": "China", "KR": "South Korea", "TW": "Taiwan", "IN": "India", "BR": "Brazil", "ZA": "South Africa", "SA": "Saudi Arabia", "AE": "United Arab Emirates", "MX": "Mexico", "ID": "Indonesia", "TH": "Thailand", "MY": "Malaysia", "PH": "Philippines", "PL": "Poland", "TR": "Turkey", "CL": "Chile", "CO": "Colombia", "PE": "Peru", "GR": "Greece", "HU": "Hungary", "CZ": "Czech Republic", "QA": "Qatar", "KW": "Kuwait", "EG": "Egypt", "IE": "Ireland", "BE": "Belgium", "AT": "Austria", "FI": "Finland", "NO": "Norway", "PT": "Portugal", "NZ": "New Zealand", "IL": "Israel", "LU": "Luxembourg", "KY": "Cayman Islands", "BM": "Bermuda", "JE": "Jersey", "GG": "Guernsey", "VG": "British Virgin Islands", "PA": "Panama", "AR": "Argentina", "RU": "Russia", "VN": "Vietnam", "PK": "Pakistan"}
+_WK = ("weight", "gewichtung", "ponderación", "ponderacion", "pondération", "ponderation", "ponderazione", "ponderação", "ponderacao", "peso", "% of", "allocation", "%")
+_NX = {"name", "nombre", "nom", "nome", "holding", "security", "security name", "description", "bezeichnung", "ticker", "symbol", "símbolo", "simbolo", "issuer ticker", "emittententicker", "ticker del emisor", "ticker de l'émetteur", "ticker dell'emittente"}
+
 def parse_holdings(grid):
-    """Procura a linha de cabeçalho (nome/ticker + peso) e devolve dict(df, date), ou None se o ficheiro não tiver uma tabela de holdings."""
+    """Procura a linha de cabeçalho (nome/ticker + peso; en/de/es/fr/it/pt) e devolve dict(df, date, hdr, cov), ou None se o ficheiro não tiver uma tabela de holdings."""
     low = lambda c: str(c).strip().lower() if c is not None else ""
     hi = None
     for i, row in enumerate(grid[:60]):
         cs = [low(c) for c in row]
-        if any("weight" in c or c.startswith("%") or "% of" in c or "allocation" in c for c in cs) and any(c in ("name", "holding", "security", "security name", "description", "ticker", "symbol", "issuer ticker") or c.startswith("name") for c in cs): hi = i; break
+        if any(any(k in c for k in _WK) for c in cs) and any(c in _NX or c.startswith(("name", "nombre")) for c in cs): hi = i; break
     if hi is None: return None
     hdr = [low(c) for c in grid[hi]]
     def col(*keys):
         for k in keys:
             for j, h in enumerate(hdr):
-                if h and k in h: return j
+                if h and ((h == k[1:]) if k.startswith("=") else (k in h)): return j
         return None
-    jw, jn, jt, js, jc, jm = col("weight", "% of", "allocation", "%"), col("name", "holding", "security", "description"), col("ticker", "symbol"), col("sector"), col("location", "country"), col("market currency", "currency")
+    jw = col(*_WK); jn = col("name", "nombre", "nome", "bezeichnung", "holding", "security", "description", "=nom"); jt = col("ticker", "symbol", "símbolo", "simbolo"); js = col("sector", "sektor", "secteur", "settore", "setor")
+    jc = col("location", "country", "standort", "ubicación", "ubicacion", "localisation", "=land", "=pays", "=país", "=pais", "=paese", "domicil"); jm = col("market currency", "marktwährung", "marktwaehrung", "divisa de mercado", "devise du marché", "moeda de mercado", "valuta di mercato", "currency", "währung", "divisa", "devise", "moeda", "valuta"); ji = col("isin")
     if jw is None or (jn is None and jt is None): return None
     def g(r, j):
         if j is None or j >= len(r) or r[j] is None: return None
-        s = str(r[j]).strip(); return None if s in ("", "-", "—", "nan") else s
+        v = str(r[j]).strip(); return None if v in ("", "-", "—", "nan") else v
     rows = []
     for r in grid[hi + 1:]:
         w = _num(r[jw]) if jw < len(r) else float("nan")
-        if w == w: rows.append((g(r, jt), g(r, jn) or g(r, jt), w, g(r, js), g(r, jc), g(r, jm)))
+        if w == w:
+            co = g(r, jc); isin = g(r, ji)
+            if not co and isin and len(isin) >= 2: co = ISO2.get(isin[:2].upper())  # sem coluna de país: usa o país do ISIN
+            rows.append((g(r, jt), g(r, jn) or g(r, jt), w, g(r, js), co, g(r, jm)))
     if len(rows) < 3: return None
     df = pd.DataFrame(rows, columns=HCOLS); df["w"] = df["w"].astype(float)
     if df["w"].sum() > 1.5: df["w"] = df["w"] / 100  # percentagens -> frações
-    df["sector"] = df["sector"].map(lambda s: SEC_ISH.get(s, s)); df["country"] = df["country"].map(lambda s: CTRY_FIX.get(s, s)); df["currency"] = df["currency"].map(lambda s: "GBP" if s in ("GBp", "GBX") else s)
-    date = next((str(r[1]).strip() for r in grid[:hi] if len(r) > 1 and "as of" in low(r[0]) and r[1]), None)
-    return dict(df=df, date=date)
+    df["sector"] = df["sector"].map(lambda v: SEC_TR.get(v.lower(), SEC_ISH.get(v, v)) if v else v); df["country"] = df["country"].map(lambda v: CTRY_TR.get(v.lower(), CTRY_FIX.get(v, v)) if v else v); df["currency"] = df["currency"].map(lambda v: "GBP" if v in ("GBp", "GBX") else v)
+    date = next((str(r[1]).strip() for r in grid[:hi] if len(r) > 1 and ("as of" in low(r[0]) or "stand" in low(r[0]) or "fecha" in low(r[0]) or "data" in low(r[0])) and r[1]), None)
+    cov = {k: round(float(df[k].notna().mean()), 3) for k in ("sector", "country", "currency")}
+    return dict(df=df, date=date, hdr=[str(c).strip() for c in grid[hi] if c is not None and str(c).strip()], cov=cov)
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _hold_read(tk):
     if has("TURSO_URL"): rows = turso("SELECT v FROM kv WHERE k=?", ("hold:" + tk,)); s = rows[0][0]["value"] if rows else None
     else: s = open(f"hold_{tk}.json").read() if os.path.exists(f"hold_{tk}.json") else None
     if not s: return None
-    d = json.loads(s); return dict(date=d.get("date"), origem=d.get("origem"), df=pd.DataFrame(d["rows"], columns=HCOLS))
+    d = json.loads(s); return dict(date=d.get("date"), origem=d.get("origem"), hdr=d.get("hdr"), cov=d.get("cov"), df=pd.DataFrame(d["rows"], columns=HCOLS))
 
 def hold_get(tk):
     try: return _hold_read(tk)
     except Exception: return None
 
-def hold_put(tk, df, date, origem):
-    rows = [[None if (isinstance(v, float) and v != v) else v for v in r] for r in df.itertuples(index=False, name=None)]; s = json.dumps(dict(date=date, origem=origem, rows=rows), ensure_ascii=False)
+def hold_put(tk, df, date, origem, hdr=None, cov=None):
+    rows = [[None if (isinstance(v, float) and v != v) else v for v in r] for r in df.itertuples(index=False, name=None)]; s = json.dumps(dict(date=date, origem=origem, hdr=hdr, cov=cov, rows=rows), ensure_ascii=False)
     if has("TURSO_URL"): turso("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", ("hold:" + tk, s))
     else: open(f"hold_{tk}.json", "w").write(s)
     _hold_read.clear()
@@ -816,11 +859,11 @@ def etf_full(tk):
             p = _ish_fetch(url); tried = st.session_state.setdefault("_hold_tried", set())
             if (not sv or sv.get("date") != p["date"] or sv.get("origem") != "iShares") and (tk, p["date"]) not in tried:
                 tried.add((tk, p["date"]))
-                try: hold_put(tk, p["df"], p["date"], "iShares")
+                try: hold_put(tk, p["df"], p["date"], "iShares", p.get("hdr"), p.get("cov"))
                 except Exception: pass
-            return p["df"], dict(origem="iShares (ao vivo)", date=p["date"], erro=None)
+            return p["df"], dict(origem="iShares (ao vivo)", date=p["date"], erro=None, hdr=p.get("hdr"), cov=p.get("cov"))
         except Exception as e: err = str(e)[:160]
-    if sv: return sv["df"], dict(origem="cópia guardada" + (f" ({sv['origem']})" if sv.get("origem") else ""), date=sv.get("date"), erro=err)
+    if sv: return sv["df"], dict(origem="cópia guardada" + (f" ({sv['origem']})" if sv.get("origem") else ""), date=sv.get("date"), erro=err, hdr=sv.get("hdr"), cov=sv.get("cov"))
     return None, dict(origem=None, date=None, erro=err)
 
 def lookthrough(tk):
@@ -1441,8 +1484,8 @@ with t_exp:
         LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, Fq.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
         hs = {x[0] for lt in LT.values() if lt.get("full") is None for x in lt["top"]}
         with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."): F = _manual(fund_all(tuple(sorted(sy_dir | hs))))
-        n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
-        (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
+        n_y = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); n_r = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("via_ref")); n_ok = n_y + n_r; c_a, c_b = st.columns([4, 1])
+        (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Setor/país/moeda obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings ({n_y} pelo Yahoo, {n_r} pelas listas da iShares)." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " Os restantes ficam em 'Sem dados': preenche-os na caixa de baixo ou tenta de novo dentro de uns minutos."))
         if c_b.button("🔁 Tentar de novo", key="exp_retry"): fund_all(tuple(sorted(sy_dir | hs)), force=True); st.rerun()
         etf_list = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and isetf(tk, Fq.get(S["ymap"].get(tk, tk)))]
         if True:
@@ -1454,7 +1497,10 @@ with t_exp:
                 if st.button("🔁 Atualizar holdings agora", key="hold_refresh"): _ish_fetch.clear(); _hold_read.clear(); st.rerun()
                 for tk in etf_list:
                     lt_ = LT.get(tk); fi_ = (lt_ or {}).get("finfo") or {}; full_ = (lt_ or {}).get("full")
-                    if full_ is not None: st.markdown(f"**{tk}** · ✅ {len(full_):,} holdings · {fi_.get('origem')}" + (f" · {fi_['date']}" if fi_.get("date") else "") + (f" · ⚠️ link falhou ({fi_['erro']})" if fi_.get("erro") else ""))
+                    if full_ is not None:
+                        st.markdown(f"**{tk}** · ✅ {len(full_):,} holdings · {fi_.get('origem')}" + (f" · {fi_['date']}" if fi_.get("date") else "") + (f" · ⚠️ link falhou ({fi_['erro']})" if fi_.get("erro") else ""))
+                        cv_ = fi_.get("cov") or {}
+                        if cv_: st.caption(f"Cobertura no ficheiro: setor {cv_.get('sector', 0):.0%} · país {cv_.get('country', 0):.0%} · moeda {cv_.get('currency', 0):.0%}" + (f". ⚠️ Não reconheci estas colunas no ficheiro (colunas encontradas: {', '.join(fi_.get('hdr') or [])})." if min(cv_.values()) < 0.5 else ""))
                     else: st.markdown(f"**{tk}** · ⚠️ só as maiores posições" + (" (ETF americano como proxy)" if (lt_ or {}).get("proxy") else "") + (f" · link falhou: {fi_['erro']}" if fi_.get("erro") else " · sem link nem ficheiro"))
                     c_l, c_f = st.columns(2); cur_ = S["etfsrc"][tk] if tk in S["etfsrc"] else ISH_DEF.get(tk, "")
                     nu_ = c_l.text_input("Link da página do ETF na iShares", value=cur_, key=f"hurl_{tk}", placeholder="https://www.ishares.com/uk/individual/en/products/...", help="Cola o endereço da página do ETF no site da iShares. Deixa vazio para usar só o ficheiro carregado.")
@@ -1462,7 +1508,7 @@ with t_exp:
                     up_ = c_f.file_uploader("Ou carrega o ficheiro de holdings", type=["csv", "xlsx", "xls"], key=f"hup_{tk}")
                     if up_ is not None and st.session_state.get(f"hsig_{tk}") != f"{up_.name}:{up_.size}":
                         p_ = parse_holdings(_grid(up_.getvalue(), up_.name))
-                        if p_: hold_put(tk, p_["df"], p_["date"] or dt.date.today().strftime("%d/%m/%Y"), "ficheiro"); st.session_state[f"hsig_{tk}"] = f"{up_.name}:{up_.size}"; st.rerun()
+                        if p_: hold_put(tk, p_["df"], p_["date"] or dt.date.today().strftime("%d/%m/%Y"), "ficheiro", p_.get("hdr"), p_.get("cov")); st.session_state[f"hsig_{tk}"] = f"{up_.name}:{up_.size}"; st.rerun()
                         else: c_f.error("Não encontrei a tabela de holdings: preciso de uma coluna com o nome (ou ticker) e outra com o peso.")
         dir_tk = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and tk not in etf_list]; fm_ = S.setdefault("fundman", {})
         falta_ = [tk for tk in dir_tk if not (F.get(S["ymap"].get(tk, tk)) or {}).get("sector")]
