@@ -606,9 +606,28 @@ isn = lambda x: isinstance(x, (int, float)) and x == x and abs(x) != float("inf"
 # ---- fontes alternativas ao Yahoo para setor / indústria / país / moeda das ações (stockanalysis.com)
 SUFX = {"L": ("United Kingdom", "GBP"), "DE": ("Germany", "EUR"), "F": ("Germany", "EUR"), "PA": ("France", "EUR"), "AS": ("Netherlands", "EUR"), "MI": ("Italy", "EUR"), "MC": ("Spain", "EUR"), "LS": ("Portugal", "EUR"), "SW": ("Switzerland", "CHF"),
         "TO": ("Canada", "CAD"), "V": ("Canada", "CAD"), "HK": ("Hong Kong", "HKD"), "T": ("Japan", "JPY"), "AX": ("Australia", "AUD"), "ST": ("Sweden", "SEK"), "CO": ("Denmark", "DKK"), "OL": ("Norway", "NOK"), "HE": ("Finland", "EUR"),
-        "BR": ("Belgium", "EUR"), "VI": ("Austria", "EUR"), "IR": ("Ireland", "EUR"), "KS": ("South Korea", "KRW"), "TW": ("Taiwan", "TWD"), "SS": ("China", "CNY"), "SZ": ("China", "CNY"), "SA": ("Brazil", "BRL"), "NS": ("India", "INR"), "BO": ("India", "INR"), "MX": ("Mexico", "MXN")}
+        "BR": ("Belgium", "EUR"), "VI": ("Austria", "EUR"), "IR": ("Ireland", "EUR"), "KS": ("South Korea", "KRW"), "KQ": ("South Korea", "KRW"), "WA": ("Poland", "PLN"), "SI": ("Singapore", "SGD"), "TA": ("Israel", "ILS"), "BK": ("Thailand", "THB"), "TW": ("Taiwan", "TWD"), "SS": ("China", "CNY"), "SZ": ("China", "CNY"), "SA": ("Brazil", "BRL"), "NS": ("India", "INR"), "BO": ("India", "INR"), "MX": ("Mexico", "MXN")}
 
-SA_EX = {"DE": "etr", "F": "fra", "PA": "epa", "AS": "ams", "MI": "bit", "MC": "bme", "L": "lon", "SW": "swx", "TO": "tsx", "V": "tsxv", "HK": "hkg", "T": "tyo", "AX": "asx", "ST": "sto", "CO": "cph", "OL": "osl", "HE": "hel", "BR": "ebr", "VI": "vie", "LS": "eli", "IR": "ise", "KS": "krx", "TW": "tpe", "SS": "shh", "SZ": "szse", "SA": "bvmf", "NS": "nse", "BO": "bom", "MX": "bmv"}  # sufixo do Yahoo -> código da bolsa no stockanalysis
+BBG = {"US": "", "UN": "", "UW": "", "UQ": "", "UA": "", "UP": "", "UR": "", "JP": ".T", "JT": ".T", "GR": ".DE", "GY": ".DE", "GF": ".F", "LN": ".L", "FP": ".PA", "NA": ".AS", "IM": ".MI", "SM": ".MC", "PL": ".LS", "SW": ".SW", "SE": ".SW", "CN": ".TO", "HK": ".HK",
+       "AU": ".AX", "SS": ".ST", "DC": ".CO", "NO": ".OL", "FH": ".HE", "BB": ".BR", "AV": ".VI", "ID": ".IR", "KS": ".KS", "KQ": ".KQ", "TT": ".TW", "BZ": ".SA", "IN": ".NS", "MM": ".MX", "PW": ".WA", "SP": ".SI", "IT": ".TA", "TB": ".BK"}  # códigos de bolsa da Bloomberg -> sufixo do Yahoo
+
+def yf_sym(t):
+    """Ticker de um ficheiro de holdings -> símbolo do Yahoo em maiúsculas (IONQ US -> IONQ, 6701 JP -> 6701.T, IFX GR -> IFX.DE). Devolve None para linhas sem ticker (caixa, '--')."""
+    t = re.sub(r"\s+(Equity|Comdty|Index)$", "", str(t or "").strip(), flags=re.I)
+    if t in ("", "-", "--", "—", "nan", "None"): return None
+    m = re.match(r"^(.+?)\s+([A-Za-z0-9]{2})$", t)
+    if m and (m.group(2).upper() in BBG or m.group(2).upper() in ("CH", "C1", "C2")):
+        b, c = m.group(1).upper().replace("/", "-").replace(" ", "-"), m.group(2).upper()
+        if c in ("CH", "C1", "C2"): return b + (".SS" if b.startswith(("6", "9")) else ".SZ")
+        return (b.zfill(4) if c == "HK" and b.isdigit() else b) + BBG[c]
+    return t.upper().replace("/", "-").replace(" ", "-")
+
+def need_syms(fu, limit=80):
+    """Holdings de um ficheiro a que falta setor ou país: {ticker: símbolo Yahoo}, só as maiores por peso (para não fazer centenas de pedidos)."""
+    d = fu[fu["sector"].isna() | fu["country"].isna()].sort_values("w", ascending=False).head(limit)
+    return {t: y for t in d["ticker"] for y in [yf_sym(t)] if y}
+
+SA_EX = {"DE": "etr", "F": "fra", "PA": "epa", "AS": "ams", "MI": "bit", "MC": "bme", "L": "lon", "SW": "swx", "TO": "tsx", "V": "tsxv", "HK": "hkg", "T": "tyo", "AX": "asx", "ST": "sto", "CO": "cph", "OL": "osl", "HE": "hel", "BR": "ebr", "VI": "vie", "LS": "eli", "IR": "ise", "KS": "krx", "KQ": "krx", "WA": "wse", "SI": "sgx", "TA": "tlv", "BK": "bkk", "TW": "tpe", "SS": "shh", "SZ": "szse", "SA": "bvmf", "NS": "nse", "BO": "bom", "MX": "bmv"}  # sufixo do Yahoo -> código da bolsa no stockanalysis
 
 @st.cache_resource
 def _sa_cache(): return {}  # símbolo -> (hora, dados); sucessos 7 dias, falhas 15 minutos
@@ -707,12 +726,14 @@ def fund_all(syms, force=False):
     incompleto = lambda d: bool(d) and (bool(d.get("fallback")) or (d.get("quoteType") == "EQUITY" and not (d.get("sector") and d.get("country"))))  # ação sem setor/país: o Yahoo respondeu a meio
     stale = lambda x: (force and (not (store.get(x) or (0, {}))[1] or incompleto(store[x][1]))) or x not in store or now - store[x][0] > (21600 if store[x][1] and not incompleto(store[x][1]) else 600) or (bool(store[x][1]) and "country" not in store[x][1])
     todo = [x for x in syms if stale(x)]
+    yfail = []
     def job(sym):
         r = {}
-        for k in range(1 if (_fund_disk()["d"].get(sym) or {}).get("sector") else 3):  # com cópia guardada, o Yahoo só é tentado uma vez
+        for k in range(1 if ((_fund_disk()["d"].get(sym) or {}).get("sector") or len(yfail) >= 3) else 3):  # com cópia guardada, ou se o Yahoo já falhou várias vezes seguidas, só se tenta uma vez
             r = _fund1(sym)
-            if r: break
-            time.sleep(2.0 * (k + 1))
+            if r: yfail.clear(); break
+            time.sleep(2.0 * (k + 1)) if k < 2 and len(yfail) < 3 else None
+        if not r: yfail.append(sym)
         return _fund_merge(sym, r)
     if todo:
         upd = {}; _fund_disk(); _sa_cache()
@@ -1031,14 +1052,20 @@ def exposure_lines(sub, F, LT):
         att = lambda g: dict(sector=g.get("sector"), industry=g.get("industry"), country=g.get("country"), currency=("GBP" if g.get("currency") == "GBp" else g.get("currency")))
         if lt and lt.get("full") is not None:  # lista completa do ETF: setor, país e moeda vêm do próprio ficheiro
             fu = lt["full"]; tw = float(fu["w"].sum()); meta[tk] = (meta.get(tk, (0.0, {}))[0] + v, {})
-            for t_, nm_, w_, sc_, co_, cu_ in fu.itertuples(index=False, name=None): L.append(dict(Holding=nm_ or t_, Via=tk, v=v * w_, sector=sc_, industry=(f"{sc_} (só setor)" if sc_ else None), country=co_, currency=cu_))
+            for t_, nm_, w_, sc_, co_, cu_ in fu.itertuples(index=False, name=None):
+                ys = yf_sym(t_); g = (F.get(ys) or {}) if ys else {}
+                if g.get("sector") or g.get("country"):  # a empresa tem dados (Yahoo/stockanalysis/ação direta): usa os mesmos que a ação direta, para somarem no mesmo setor/país
+                    sc_, co_, cu_, ind_ = g.get("sector") or sc_, g.get("country") or co_, g.get("currency") or cu_, g.get("industry") or (f"{g.get('sector') or sc_} (só setor)" if (g.get("sector") or sc_) else None)
+                else: ind_ = f"{sc_} (só setor)" if sc_ else None
+                if ys is None and not sc_: sc_ = "Caixa e derivados"; nm_ = nm_ if nm_ not in (None, "--") else "Caixa / outros (sem ticker)"
+                L.append(dict(Holding=g.get("longName") or nm_ or t_, Via=tk, v=v * w_, sym=ys, sector=sc_, industry=ind_, country=co_, currency=("GBP" if cu_ == "GBp" else cu_)))
             if tw < 0.99: L.append(dict(Holding=f"Resto de {tk}", Via=tk, v=v * (1 - tw), resto=True, sector=None, industry=None, country=None, currency=None))
         elif lt:
             tw = sum(x[2] for x in lt["top"]); meta[tk] = (meta.get(tk, (0.0, lt["sectors"]))[0] + v, lt["sectors"])
-            for hs, nm, w in lt["top"]: L.append(dict(Holding=nm or hs, Via=tk, v=v * w, **att(fill(F.get(hs), hs))))
+            for hs, nm, w in lt["top"]: L.append(dict(Holding=nm or hs, Via=tk, v=v * w, sym=yf_sym(hs), **att(fill(F.get(hs), hs))))
             if tw < 1: L.append(dict(Holding=f"Resto de {tk}", Via=tk, v=v * (1 - tw), resto=True, sector=None, industry=None, country=None, currency=None))
-        elif tk in ASSET_OVR: L.append(dict(Holding=tk, Via="Direta", v=v, **ASSET_OVR[tk]))
-        else: L.append(dict(Holding=tk, Via="Direta", v=v, **att(f)))
+        elif tk in ASSET_OVR: L.append(dict(Holding=tk, Via="Direta", v=v, sym=tk.upper(), **ASSET_OVR[tk]))
+        else: L.append(dict(Holding=tk, Via="Direta", v=v, sym=str(sy).upper(), **att(f)))
         if not lt and not f.get("currency") and tk not in ASSET_OVR and L[-1]["currency"] is None: L[-1]["currency"] = r["Moeda"]
     return L, meta
 
@@ -1549,8 +1576,8 @@ with t_rad:
             for _, r_ in dfa[dfa["Pie"].isin(show)].iterrows():
                 lt = LT.get(r_["Ativo"])
                 if lt:
-                    for sy_, nm_, w_ in (lt["full"][["ticker", "name", "w"]].itertuples(index=False, name=None) if lt.get("full") is not None else lt["top"]): sy_ = sy_ or nm_; e_ = ex.setdefault(sy_, dict(Empresa=nm_, Direto=0.0, ETFs=0.0)); e_["ETFs"] += r_["Valor €"] * w_
-                else: e_ = ex.setdefault(S["ymap"].get(r_["Ativo"], r_["Ativo"]), dict(Empresa=r_["Ativo"], Direto=0.0, ETFs=0.0)); e_["Direto"] += r_["Valor €"]
+                    for sy_, nm_, w_ in (lt["full"][["ticker", "name", "w"]].itertuples(index=False, name=None) if lt.get("full") is not None else lt["top"]): sy_ = yf_sym(sy_) or nm_ or "Outros"; e_ = ex.setdefault(sy_, dict(Empresa=nm_, Direto=0.0, ETFs=0.0)); e_["ETFs"] += r_["Valor €"] * w_
+                else: e_ = ex.setdefault(str(S["ymap"].get(r_["Ativo"], r_["Ativo"])).upper(), dict(Empresa=r_["Ativo"], Direto=0.0, ETFs=0.0)); e_["Direto"] += r_["Valor €"]
             X = pd.DataFrame(ex).T.reset_index().rename(columns={"index": "Símbolo"}); tv = dfa[dfa["Pie"].isin(show)]["Valor €"].sum()
             if len(X): X["Total €"] = X["Direto"] + X["ETFs"]; X["% do total"] = X["Total €"] / tv * 100; st.dataframe(X.sort_values("Total €", ascending=False).head(20).style.format({"Direto": "{:.2f}", "ETFs": "{:.2f}", "Total €": "{:.2f}", "% do total": "{:.1f}"}), hide_index=True, width="stretch")
             st.caption("ETFs com lista completa (iShares ou ficheiro) entram com todas as holdings; os outros só com as maiores posições do Yahoo (ou de um ETF americano como proxy). Só se somam holdings com o mesmo símbolo: empresas fora dos EUA aparecem com o ticker local no ETF e podem não juntar-se à ação direta.")
@@ -1577,6 +1604,7 @@ with t_exp:
         sy_dir = {S["ymap"].get(t, t) for t in dfa["Ativo"]}; Fq = fund_all(tuple(sorted(sy_dir)))
         LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, Fq.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
         hs = {x[0] for lt in LT.values() if lt.get("full") is None for x in lt["top"]}
+        hs |= {y for lt in LT.values() if lt.get("full") is not None for y in need_syms(lt["full"]).values()}  # ficheiros só com ticker e peso: setor, país e moeda obtêm-se pelo ticker
         with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."): F = _manual(fund_all(tuple(sorted(sy_dir | hs))))
         n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
         (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
@@ -1598,7 +1626,11 @@ with t_exp:
                     if full_ is not None:
                         st.markdown(f"**{tk}** · ✅ {len(full_):,} holdings · {fi_.get('origem')}" + (f" · {fi_['date']}" if fi_.get("date") else "") + (f" · ⚠️ link falhou ({fi_['erro']})" if fi_.get("erro") else ""))
                         cv_ = fi_.get("cov") or {}
-                        if cv_: st.caption(f"Cobertura no ficheiro: setor {cv_.get('sector', 0):.0%} · país {cv_.get('country', 0):.0%} · moeda {cv_.get('currency', 0):.0%}" + (f". ⚠️ Não reconheci estas colunas no ficheiro (colunas encontradas: {', '.join(fi_.get('hdr') or [])})." if min(cv_.values()) < 0.5 else ""))
+                        if cv_:
+                            if min(cv_.values()) < 0.5:  # ficheiro só com ticker e peso: completo pelo ticker (Yahoo > guardado > stockanalysis)
+                                w_ok = float(full_.loc[[bool(F.get(yf_sym(t_) or "") and (F.get(yf_sym(t_)) or {}).get("sector")) for t_ in full_["ticker"]], "w"].sum()) / (float(full_["w"].sum()) or 1)
+                                st.caption(f"O ficheiro só traz {', '.join(fi_.get('hdr') or [])}: setor, país e moeda são completados automaticamente pelo ticker (cobertura atual: {w_ok:.0%} do peso). Os tickers no formato Bloomberg (IONQ US, 6701 JP, IFX GR) são convertidos para símbolos do Yahoo.")
+                            else: st.caption(f"Cobertura no ficheiro: setor {cv_.get('sector', 0):.0%} · país {cv_.get('country', 0):.0%} · moeda {cv_.get('currency', 0):.0%}")
                     else: st.markdown(f"**{tk}** · ⚠️ só as maiores posições" + (" (ETF americano como proxy)" if (lt_ or {}).get("proxy") else "") + (f" · link falhou: {fi_['erro']}" if fi_.get("erro") else " · sem link nem ficheiro"))
                     c_l, c_f = st.columns(2); cur_ = S["etfsrc"][tk] if tk in S["etfsrc"] else ISH_DEF.get(tk, "")
                     nu_ = c_l.text_input("Link da página do ETF na iShares", value=cur_, key=f"hurl_{tk}", placeholder="https://www.ishares.com/uk/individual/en/products/...", help="Cola o endereço da página do ETF no site da iShares. Deixa vazio para usar só o ficheiro carregado.")
@@ -1637,6 +1669,13 @@ with t_exp:
                 sp = dfa[dfa["Pie"] == p]; Lp, mp = exposure_lines(sp, F, LT); cols_[p] = aggregate(Lp, mp, key, est) / sp["Valor €"].sum() * 100
             Lt_, mt_ = exposure_lines(dfa, F, LT); Cm = pd.DataFrame(cols_).fillna(0.0); Cm["Carteira"] = aggregate(Lt_, mt_, key, est) / dfa["Valor €"].sum() * 100
             Cm = Cm.fillna(0.0).sort_values("Carteira", ascending=False); st.dataframe(Cm.style.format("{:.1f}%").apply(_blues, axis=None), width="stretch")
+        with st.expander("Por empresa (direto + ETFs somados)"):
+            E = pd.DataFrame([{"Símbolo": l.get("sym") or l["Holding"], "Empresa": l["Holding"], "Via": l["Via"], "v": l["v"], "setor": l["sector"], "país": l["country"]} for l in L if not l.get("resto")])
+            if len(E):
+                G = E.groupby("Símbolo").agg(Empresa=("Empresa", "first"), Direto=("v", lambda x: x[E.loc[x.index, "Via"] == "Direta"].sum()), ETFs=("v", lambda x: x[E.loc[x.index, "Via"] != "Direta"].sum()), Setor=("setor", "first"), País=("país", "first")).reset_index()
+                G["Total €"] = G["Direto"] + G["ETFs"]; G["% da seleção"] = G["Total €"] / tot * 100 if tot else 0
+                st.dataframe(G.sort_values("Total €", ascending=False).style.format({"Direto": "{:.2f}", "ETFs": "{:.2f}", "Total €": "{:.2f}", "% da seleção": "{:.2f}"}, na_rep="—"), hide_index=True, width="stretch")
+                st.caption("A mesma empresa aparece uma só vez, com o valor da posição direta somado ao que tens dela dentro dos ETFs (símbolos da Bloomberg convertidos: IONQ US = IONQ).")
         with st.expander("Holdings (linhas detalhadas)"):
             D = pd.DataFrame([{"Holding": l["Holding"], "Via": l["Via"], "Valor €": l["v"], "% da seleção": l["v"] / tot * 100 if tot else 0, "Setor": l["sector"], "Indústria": l["industry"], "País": l["country"], "Moeda": l["currency"]} for l in L]).sort_values("Valor €", ascending=False)
             st.dataframe(D.style.format({"Valor €": "{:.2f}", "% da seleção": "{:.2f}"}, na_rep="—"), hide_index=True, width="stretch")
