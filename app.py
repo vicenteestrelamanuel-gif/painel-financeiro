@@ -1140,7 +1140,7 @@ def parse_csv(f):
 
 st.markdown('<div class="brand">📈 Painel Financeiro</div>', unsafe_allow_html=True)
 top = st.container()
-t1, t_rad, t_exp, t_day, t_div, t_cal, t2, t3 = st.tabs(["Portfólio", "Radar", "Exposição", "Resumo do dia", "Dividendos", "Calendário", "Transações", "Despesas"])
+t1, t_rad, t_an, t_day, t_div, t_cal, t2, t3 = st.tabs(["Portfólio", "Radar", "Analisador", "Resumo do dia", "Dividendos", "Calendário", "Transações", "Despesas"])
 
 # ================= PORTFÓLIO =================
 with t1:
@@ -1626,96 +1626,220 @@ with t_rad:
 
 Todas as médias são ponderadas pelo valor de cada posição, só com as posições que têm dados, e a tabela mostra a cobertura. Os fundamentais vêm do Yahoo Finance (podem estar atrasados ou em falta, sobretudo em ETFs) e são uma fotografia de hoje, não histórico. Não é aconselhamento financeiro.""")
 
-with t_exp:
-    dfa = positions("pie")
-    if dfa.empty: st.info("Sem posições abertas.")
-    else:
-        pies_e = [p for p in S["pies"] if p in set(dfa["Pie"])]; c1, c2 = st.columns([3, 2])
-        pick = c1.pills("Pie", ["Todas"] + pies_e, default="Todas", key="exp_pie", label_visibility="collapsed")or "Todas"
-        est = c2.toggle("Estimar o resto de cada ETF pelas maiores posições", value=False, key="exp_est")
-        lim = st.select_slider("Holdings a completar por ETF (as maiores por peso; o que já foi obtido fica guardado)", options=[80, 150, 300, 500, 1000], value=150, key="hold_n")
-        sy_dir = {S["ymap"].get(t, t) for t in dfa["Ativo"]}; Fq = fund_all(tuple(sorted(sy_dir)))
-        LT = {tk: lt for tk in dfa["Ativo"].unique() if isetf(tk, Fq.get(S["ymap"].get(tk, tk))) for lt in [lookthrough(tk)] if lt}
-        hs = {x[0] for lt in LT.values() if lt.get("full") is None for x in lt["top"]}
-        with st.spinner("A identificar as holdings dos ETFs (a primeira vez demora; fica guardado)..."):
-            resolve_codes([t for lt in LT.values() if lt.get("full") is not None for t in need_syms(lt["full"], lim)])  # códigos numéricos sem bolsa (2330, 700, 005930...)
-            hs |= {y for lt in LT.values() if lt.get("full") is not None for y in need_syms(lt["full"], lim).values() if not y.isdigit()}  # ficheiros só com ticker e peso: setor, país e moeda obtêm-se pelo ticker
-        with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."): F = _manual(fund_all(tuple(sorted(sy_dir | hs))))
-        n_ok = sum(1 for k in sy_dir | hs if (F.get(k) or {}).get("quoteType")); c_a, c_b = st.columns([4, 1])
-        (c_a.warning if n_ok < len(sy_dir | hs) * 0.6 else c_a.caption)(f"Dados do Yahoo obtidos para {n_ok} de {len(sy_dir | hs)} ativos/holdings." + ("" if n_ok >= len(sy_dir | hs) * 0.6 else " O Yahoo não respondeu aos restantes; ficam em 'Sem dados'. Tenta de novo dentro de uns minutos."))
-        if c_b.button("🔁 Tentar de novo", key="exp_retry"): fund_all(tuple(sorted(sy_dir | hs)), force=True); st.rerun()
-        _o = {}
-        for k_ in sy_dir:
-            o_ = (F.get(k_) or {}).get("org") or ("manual" if (F.get(k_) or {}).get("sector") else "sem dados"); _o[o_] = _o.get(o_, 0) + 1
-        st.caption("Origem do setor/país das ações: " + " · ".join(f"{k} {v}" for k, v in sorted(_o.items())) + ". (Yahoo > cópia guardada > stockanalysis > ficheiros dos ETFs > o que escreveres à mão.)")
-        etf_list = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and isetf(tk, Fq.get(S["ymap"].get(tk, tk)))]
-        if True:
-            with st.expander("📂 Holdings completas dos ETFs · fonte e ficheiros", expanded=any((LT.get(t) or {}).get("full") is None for t in etf_list)):
-                outros_ = sorted(t for t in dfa["Ativo"].unique() if t not in ASSET_OVR and not isetf(t, Fq.get(S["ymap"].get(t, t))) or t in S.get("etfextra", []))
-                ex_ = st.multiselect("Tens algum ETF que não aparece aqui? Marca-o", outros_, default=[t for t in S.get("etfextra", []) if t in outros_], key="etf_extra")
-                if sorted(ex_) != sorted(S.get("etfextra", [])): S["etfextra"] = ex_; save(); st.rerun()
-                st.caption("Para cada ETF uso a lista completa de holdings (setor, país e moeda de cada empresa) em vez das 10 maiores do Yahoo. Fonte: CSV oficial da iShares através do link da página do ETF; se o link falhar, uso a última cópia guardada. Para outros emitentes (VanEck, Vanguard, ...) carrega o ficheiro de holdings do site deles (CSV ou Excel com colunas de nome e peso).")
-                if st.button("🔁 Atualizar holdings agora", key="hold_refresh"): _ish_fetch.clear(); _hold_read.clear(); st.rerun()
-                for tk in etf_list:
-                    lt_ = LT.get(tk); fi_ = (lt_ or {}).get("finfo") or {}; full_ = (lt_ or {}).get("full")
-                    if full_ is not None:
-                        st.markdown(f"**{tk}** · ✅ {len(full_):,} holdings · {fi_.get('origem')}" + (f" · {fi_['date']}" if fi_.get("date") else "") + (f" · ⚠️ link falhou ({fi_['erro']})" if fi_.get("erro") else ""))
-                        cv_ = fi_.get("cov") or {}
-                        if cv_:
-                            if min(cv_.values()) < 0.5:  # ficheiro só com ticker e peso: completo pelo ticker (Yahoo > guardado > stockanalysis)
-                                w_ok = float(full_.loc[[bool(F.get(yf_sym(t_) or "") and (F.get(yf_sym(t_)) or {}).get("sector")) for t_ in full_["ticker"]], "w"].sum()) / (float(full_["w"].sum()) or 1)
-                                st.caption(f"O ficheiro só traz {', '.join(fi_.get('hdr') or [])}: setor, país e moeda são completados automaticamente pelo ticker (cobertura atual: {w_ok:.0%} do peso; completo as {lim} maiores holdings, aumenta no seletor acima para ir mais longe, ou liga a estimação para repartir o resto). Tickers Bloomberg (IONQ US, 6701 JP) e códigos sem bolsa (2330, 700, 005930, WALMEX*) são convertidos para símbolos do Yahoo.")
-                            else: st.caption(f"Cobertura no ficheiro: setor {cv_.get('sector', 0):.0%} · país {cv_.get('country', 0):.0%} · moeda {cv_.get('currency', 0):.0%}")
-                    else: st.markdown(f"**{tk}** · ⚠️ só as maiores posições" + (" (ETF americano como proxy)" if (lt_ or {}).get("proxy") else "") + (f" · link falhou: {fi_['erro']}" if fi_.get("erro") else " · sem link nem ficheiro"))
-                    c_l, c_f = st.columns(2); cur_ = S["etfsrc"][tk] if tk in S["etfsrc"] else ISH_DEF.get(tk, "")
-                    nu_ = c_l.text_input("Link da página do ETF na iShares", value=cur_, key=f"hurl_{tk}", placeholder="https://www.ishares.com/uk/individual/en/products/...", help="Cola o endereço da página do ETF no site da iShares. Deixa vazio para usar só o ficheiro carregado.")
-                    if nu_.strip() != (cur_ or "").strip(): S["etfsrc"][tk] = nu_.strip(); save(); st.rerun()
-                    up_ = c_f.file_uploader("Ou carrega o ficheiro de holdings", type=["csv", "xlsx", "xls"], key=f"hup_{tk}")
-                    if up_ is not None and st.session_state.get(f"hsig_{tk}") != f"{up_.name}:{up_.size}":
-                        p_ = parse_holdings(_grid(up_.getvalue(), up_.name))
-                        if p_: hold_put(tk, p_["df"], p_["date"] or dt.date.today().strftime("%d/%m/%Y"), "ficheiro", p_.get("hdr"), p_.get("cov")); st.session_state[f"hsig_{tk}"] = f"{up_.name}:{up_.size}"; st.rerun()
-                        else: c_f.error("Não encontrei a tabela de holdings: preciso de uma coluna com o nome (ou ticker) e outra com o peso.")
-        dir_tk = [tk for tk in dfa["Ativo"].unique() if tk not in ASSET_OVR and tk not in etf_list]; fm_ = S.setdefault("fundman", {})
-        falta_ = [tk for tk in dir_tk if not (F.get(S["ymap"].get(tk, tk)) or {}).get("sector")]
-        if dir_tk:
-            with st.expander("✏️ Setor, indústria, país e moeda das ações · preencher à mão", expanded=bool(falta_)):
-                st.caption("Quando o Yahoo não responde, estes campos ficam vazios. Preenche aqui o que faltar (só as células que escreveres são guardadas) e a app passa a usar estes valores em vez dos do Yahoo. Setor: usa a lista; país em inglês (United States, Germany...); moeda de cotação (USD, EUR...).")
-                rows_ = []
-                for tk in dir_tk:
-                    y_ = F.get(S["ymap"].get(tk, tk)) or {}; m_ = fm_.get(tk) or {}
-                    rows_.append({"Ativo": tk, "Setor": m_.get("sector") or y_.get("sector") or None, "Indústria": m_.get("industry") or y_.get("industry") or None, "País": m_.get("country") or y_.get("country") or None, "Moeda": m_.get("currency") or y_.get("currency") or None})
-                ed_ = st.data_editor(pd.DataFrame(rows_), hide_index=True, disabled=["Ativo"], key="fm_ed", width="stretch", column_config={"Setor": st.column_config.SelectboxColumn(options=["Technology", "Financial Services", "Healthcare", "Consumer Cyclical", "Consumer Defensive", "Communication Services", "Industrials", "Energy", "Utilities", "Real Estate", "Basic Materials"])})
-                if st.button("Guardar dados das ações", key="fm_save"):
-                    cl_ = lambda x: str(x).strip() if x is not None and x == x else ""
-                    novo_ = {r["Ativo"]: {k: v for k, v in dict(sector=cl_(r["Setor"]), industry=cl_(r["Indústria"]), country=cl_(r["País"]), currency=cl_(r["Moeda"])).items() if v} for _, r in ed_.iterrows()}
-                    S["fundman"] = {k: v for k, v in novo_.items() if v}; save(); st.rerun()
-        sub = dfa if pick == "Todas" else dfa[dfa["Pie"] == pick]; L, meta = exposure_lines(sub, F, LT); tot = sub["Valor €"].sum(); k_ = st.columns(3)
-        k_[0].markdown(card("Valor da seleção", num(tot) + " €", f'<span class="chip nt">{len(sub)} posições</span>', "#6D5BF7" if pick == "Todas" else pcol(pick)), unsafe_allow_html=True)
-        etf_v = sum(v for v, _ in meta.values()); k_[1].markdown(card("Em ETFs vistos por dentro", num(etf_v) + " €", f'<span class="chip nt">{len(meta)} ETFs com composição</span>', "#3B82F6"), unsafe_allow_html=True)
-        k_[2].markdown(card("Holdings listadas", str(len({l["Holding"] for l in L if not l.get("resto")})), '<span class="chip nt">diretas + maiores posições dos ETFs</span>', "#0FB5A6"), unsafe_allow_html=True)
-        ag = {key: aggregate(L, meta, key, est) for _, key, _ in DIMS}; g1 = st.columns(2)
-        for n_, (nm, key, cl) in enumerate(DIMS):
-            s_ = ag[key].sort_values(ascending=False); s_ = pd.concat([s_.head(12), pd.Series({"Outros": s_.iloc[12:].sum()})]) if len(s_) > 12 else s_; p_ = s_ / tot * 100 if tot else s_
-            fg = go.Figure(go.Bar(x=p_.values[::-1], y=list(p_.index[::-1]), orientation="h", marker_color=cl, text=[f"{v:.1f}%" for v in p_.values[::-1]], textposition="outside", hovertemplate="%{y}: %{x:.1f}%<extra></extra>"))
-            g1[n_ % 2].plotly_chart(fg.update_layout(title=f"{nm}" + (f" · {pick}" if pick != "Todas" else " · carteira"), height=380, xaxis=dict(ticksuffix=" %", range=[0, max(p_.max() * 1.25, 5) if len(p_) else 5]), margin=dict(t=46, b=10, l=10, r=30), paper_bgcolor="rgba(0,0,0,0)"), width="stretch", key=f"exp_{nm}")
-        with st.expander("Comparar as pies"):
-            dsel = st.radio("Dimensão", [d[0] for d in DIMS], horizontal=True, key="exp_dim"); key = [d[1] for d in DIMS if d[0] == dsel][0]; cols_ = {}
-            for p in pies_e:
-                sp = dfa[dfa["Pie"] == p]; Lp, mp = exposure_lines(sp, F, LT); cols_[p] = aggregate(Lp, mp, key, est) / sp["Valor €"].sum() * 100
-            Lt_, mt_ = exposure_lines(dfa, F, LT); Cm = pd.DataFrame(cols_).fillna(0.0); Cm["Carteira"] = aggregate(Lt_, mt_, key, est) / dfa["Valor €"].sum() * 100
-            Cm = Cm.fillna(0.0).sort_values("Carteira", ascending=False); st.dataframe(Cm.style.format("{:.1f}%").apply(_blues, axis=None), width="stretch")
-        with st.expander("Por empresa (direto + ETFs somados)"):
-            E = pd.DataFrame([{"Símbolo": l.get("sym") or l["Holding"], "Empresa": l["Holding"], "Via": l["Via"], "v": l["v"], "setor": l["sector"], "país": l["country"]} for l in L if not l.get("resto")])
-            if len(E):
-                G = E.groupby("Símbolo").agg(Empresa=("Empresa", "first"), Direto=("v", lambda x: x[E.loc[x.index, "Via"] == "Direta"].sum()), ETFs=("v", lambda x: x[E.loc[x.index, "Via"] != "Direta"].sum()), Setor=("setor", "first"), País=("país", "first")).reset_index()
-                G["Total €"] = G["Direto"] + G["ETFs"]; G["% da seleção"] = G["Total €"] / tot * 100 if tot else 0
-                st.dataframe(G.sort_values("Total €", ascending=False).style.format({"Direto": "{:.2f}", "ETFs": "{:.2f}", "Total €": "{:.2f}", "% da seleção": "{:.2f}"}, na_rep="—"), hide_index=True, width="stretch")
-                st.caption("A mesma empresa aparece uma só vez, com o valor da posição direta somado ao que tens dela dentro dos ETFs (símbolos da Bloomberg convertidos: IONQ US = IONQ).")
-        with st.expander("Holdings (linhas detalhadas)"):
-            D = pd.DataFrame([{"Holding": l["Holding"], "Via": l["Via"], "Valor €": l["v"], "% da seleção": l["v"] / tot * 100 if tot else 0, "Setor": l["sector"], "Indústria": l["industry"], "País": l["country"], "Moeda": l["currency"]} for l in L]).sort_values("Valor €", ascending=False)
-            st.dataframe(D.style.format({"Valor €": "{:.2f}", "% da seleção": "{:.2f}"}, na_rep="—"), hide_index=True, width="stretch")
-        st.caption("Ações diretas: setor, indústria e país da empresa e moeda de cotação (Yahoo). ETFs com lista completa (iShares ou ficheiro): cada holding traz setor, país e moeda do próprio ficheiro; a indústria não vem nesses ficheiros, por isso aparece só o setor. ETFs sem lista completa: as maiores posições vêm do Yahoo (ou de um ETF americano equivalente como proxy) e o resto do ETF fica 'não detalhado', a menos que ligues a estimativa. Os setores do ficheiro (GICS) foram convertidos para os nomes do Yahoo, mas as duas classificações não coincidem a 100 %. Ouro (4GLD): tratado como matéria-prima em USD. Não é aconselhamento financeiro.")
+# ================= ANALISADOR DE AÇÕES =================
+AN_M = [("pe", "P/E", "x"), ("pfcf", "P/FCF", "x"), ("roic", "ROIC", "%"), ("roa", "ROA", "%"), ("divy", "Dividend Yield", "%"), ("payout", "Payout", "%"), ("revg", "Revenue Growth", "%"),
+        ("profg", "Profit Growth", "%"), ("epsg", "EPS Growth", "%"), ("gm", "Gross Margin", "%"), ("ebitdam", "EBITDA Margin", "%"), ("pm", "Profit Margin", "%"), ("nde", "Net Debt / EBITDA", "x"), ("de", "Debt / Equity", "x")]
+NA_FIN = {"pfcf", "roic", "gm", "ebitdam", "nde", "de"}  # não fazem sentido para bancos e seguradoras
+_GR = {"Energy": (8, -15), "Basic Materials": (8, -15), "Utilities": (5, -5), "Consumer Defensive": (5, -3), "Real Estate": (5, -10)}
+# metrica: (direção, (verde, vermelho) por defeito, {setor: (verde, vermelho)}). "lo" = menor é melhor; "hi" = maior é melhor.
+THR = {
+ "pe": ("lo", (15, 30), {"Technology": (22, 40), "Communication Services": (18, 32), "Healthcare": (20, 35), "Consumer Defensive": (20, 28), "Utilities": (17, 24), "Financial Services": (11, 17), "Energy": (10, 16), "Basic Materials": (12, 20), "Industrials": (18, 28), "Real Estate": (30, 50), "Consumer Cyclical": (17, 28)}),
+ "pfcf": ("lo", (16, 30), {"Technology": (24, 45), "Communication Services": (18, 35), "Healthcare": (20, 38), "Consumer Defensive": (20, 30), "Utilities": (25, 50), "Energy": (10, 18), "Basic Materials": (13, 24), "Industrials": (20, 32), "Real Estate": (25, 45), "Consumer Cyclical": (18, 30)}),
+ "roic": ("hi", (15, 8), {"Technology": (18, 9), "Utilities": (7, 4), "Real Estate": (6, 3), "Energy": (10, 5), "Basic Materials": (10, 5), "Healthcare": (14, 7)}),
+ "roa": ("hi", (7, 3), {"Technology": (10, 4), "Financial Services": (1.0, 0.5), "Utilities": (3, 1.5), "Real Estate": (3, 1), "Energy": (6, 2.5), "Basic Materials": (6, 2.5)}),
+ "divy": ("hi", (3, 1.5), {"Technology": (1.5, 0.5), "Utilities": (4, 2.5), "Real Estate": (4.5, 3), "Consumer Defensive": (3, 1.8), "Financial Services": (3.5, 2), "Energy": (4, 2), "Healthcare": (2, 1), "Communication Services": (2, 0.8)}),
+ "payout": ("lo", (60, 90), {"Utilities": (75, 95), "Real Estate": (90, 130), "Financial Services": (50, 75), "Technology": (40, 70), "Energy": (50, 80)}),
+ "revg": ("hi", (8, 2), {"Technology": (12, 5), "Utilities": (4, 1), "Consumer Defensive": (4, 1), "Energy": (5, -5), "Basic Materials": (5, -5), "Financial Services": (6, 2), "Real Estate": (5, 1), "Industrials": (6, 2)}),
+ "profg": ("hi", (10, 0), _GR), "epsg": ("hi", (10, 0), _GR),
+ "gm": ("hi", (40, 20), {"Technology": (55, 35), "Healthcare": (55, 35), "Communication Services": (50, 30), "Consumer Defensive": (35, 20), "Industrials": (32, 20), "Basic Materials": (25, 12), "Energy": (35, 15), "Real Estate": (60, 35), "Utilities": (35, 20), "Consumer Cyclical": (33, 18)}),
+ "ebitdam": ("hi", (25, 10), {"Technology": (30, 15), "Utilities": (35, 20), "Real Estate": (50, 30), "Energy": (30, 15), "Industrials": (18, 10), "Consumer Cyclical": (15, 8), "Consumer Defensive": (15, 8), "Basic Materials": (22, 12), "Healthcare": (28, 15), "Communication Services": (30, 18)}),
+ "pm": ("hi", (15, 5), {"Technology": (22, 10), "Financial Services": (22, 12), "Utilities": (12, 6), "Real Estate": (25, 10), "Consumer Defensive": (8, 3), "Consumer Cyclical": (8, 3), "Industrials": (10, 5), "Energy": (10, 4), "Basic Materials": (10, 4)}),
+ "nde": ("lo", (2, 3.5), {"Utilities": (4.5, 6.5), "Real Estate": (6, 8.5), "Energy": (1.5, 3), "Technology": (1.5, 3), "Communication Services": (3, 4.5), "Healthcare": (2.5, 4)}),
+ "de": ("lo", (0.6, 1.5), {"Utilities": (1.5, 2.5), "Real Estate": (1.2, 2.2), "Technology": (0.8, 1.8), "Consumer Defensive": (1.0, 2.0), "Communication Services": (1.0, 2.0), "Industrials": (0.8, 1.8), "Consumer Cyclical": (0.8, 1.8)}),
+}
+SA_LAB = {"pe": ["PE Ratio", "P/E Ratio"], "pfcf": ["P/FCF Ratio"], "roic": ["Return on Invested Capital (ROIC)", "Return on Invested Capital"], "roa": ["Return on Assets (ROA)", "Return on Assets"],
+          "divy": ["Dividend Yield"], "payout": ["Payout Ratio"], "gm": ["Gross Margin"], "ebitdam": ["EBITDA Margin"], "pm": ["Profit Margin"], "de": ["Debt / Equity"], "nde": ["Net Debt / EBITDA"]}
+AC = {"g": ("#DDF5E7", "#0B7A3B"), "y": ("#FEF3C7", "#92600A"), "r": ("#FDE3E4", "#B4232A"), "n": ("#ECEBF7", "#6B6A8C")}
 
+def _pv(s):
+    s = str(s or "").strip()
+    if s in ("", "-", "—", "n/a", "N/A"): return None
+    try: return float(s.replace(",", "").replace("%", "").replace("x", "").replace("$", ""))
+    except ValueError: return None
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _sa_stats(sym):
+    """Rácios da página 'statistics' do stockanalysis.com (reserva e verificação cruzada ao Yahoo)."""
+    suf = sym.rsplit(".", 1)[1].upper() if sym.count(".") == 1 else ""; base = sym.rsplit(".", 1)[0] if suf in SA_EX else sym; out = {}
+    url = f"https://stockanalysis.com/quote/{SA_EX[suf]}/{base.upper()}/statistics/" if suf in SA_EX else f"https://stockanalysis.com/stocks/{base.lower().replace('-', '.')}/statistics/"
+    try:
+        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"})
+        if r.status_code == 200:
+            html = re.sub(r"(?is)<(script|style).*?</\1>", " ", r.text); lines = [re.sub(r"\s+", " ", x.replace("&amp;", "&")).strip() for x in re.sub(r"<[^>]+>", "\n", html).split("\n")]; lines = [x for x in lines if x]
+            for k, labs in SA_LAB.items():
+                for lab in labs:
+                    j = next((n for n, x in enumerate(lines[:-1]) if x == lab), None)
+                    v = _pv(lines[j + 1]) if j is not None else None
+                    if v is not None: out[k] = v; break
+    except Exception: pass
+    return out
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def an_data(sym):
+    """Métricas de uma ação: Yahoo (info + demonstrações financeiras) primeiro, stockanalysis para preencher o que falta e para verificar."""
+    try: i = dict(yf.Ticker(sym).info or {})
+    except Exception: i = {}
+    FD = fin_data(sym); I, CF, BS, CFq = FD.get("ia"), FD.get("cfa"), FD.get("bsa"), FD.get("cfq")
+    price, cur = quote(sym)
+    if price is None: price, cur = i.get("currentPrice") or i.get("regularMarketPrice"), i.get("currency")
+    fc = i.get("financialCurrency") or cur; kx = 1.0
+    if fc and cur and fc != cur: kx = quote(f"{fc}{cur}=X")[0] or 1.0  # câmbio moeda das demonstrações -> moeda de cotação
+    rev, ni, eps = frow(I, ["Total Revenue", "Operating Revenue"]), frow(I, ["Net Income", "Net Income Common Stockholders"]), frow(I, ["Diluted EPS", "Basic EPS"])
+    gp, ebit, pre, tax = frow(I, ["Gross Profit"]), frow(I, ["EBIT", "Operating Income"]), frow(I, ["Pretax Income"]), frow(I, ["Tax Provision"]); ebs = frow(I, ["EBITDA", "Normalized EBITDA"])
+    fcf_a, sbc_a = frow(CF, ["Free Cash Flow"]), frow(CF, ["Stock Based Compensation"]); fq, sq = frow(CFq, ["Free Cash Flow"]), frow(CFq, ["Stock Based Compensation"])
+    ic = frow(BS, ["Invested Capital"]); debt_s, eq_s, cash_s = frow(BS, ["Total Debt"]), frow(BS, ["Stockholders Equity", "Common Stock Equity"]), frow(BS, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
+    fcf = float(fq.iloc[-4:].sum()) if len(fq) >= 4 else (float(fcf_a.iloc[-1]) if len(fcf_a) else i.get("freeCashflow"))
+    sbc = float(sq.iloc[-4:].sum()) if len(sq) >= 4 else (float(sbc_a.iloc[-1]) if len(sbc_a) else None)
+    yoy = lambda s_: float((s_.iloc[-1] / s_.iloc[-2] - 1) * 100) if len(s_) >= 2 and s_.iloc[-2] > 0 else None
+    cagr = lambda s_: float(((s_.iloc[-1] / s_.iloc[0]) ** (1 / (len(s_) - 1)) - 1) * 100) if len(s_) >= 3 and s_.iloc[0] > 0 and s_.iloc[-1] > 0 else None
+    pc = lambda x: float(x) * 100 if isn(x) else None
+    debt = i.get("totalDebt") if isn(i.get("totalDebt")) else (float(debt_s.iloc[-1]) if len(debt_s) else None); cash = i.get("totalCash") if isn(i.get("totalCash")) else (float(cash_s.iloc[-1]) if len(cash_s) else None)
+    ebitda = i.get("ebitda") if isn(i.get("ebitda")) else (float(ebs.iloc[-1]) if len(ebs) else None); mcap = i.get("marketCap"); neg = set(); Y = {}
+    Y["pe"] = i.get("trailingPE") if isn(i.get("trailingPE")) and i["trailingPE"] > 0 else None
+    if Y["pe"] is None and isn(i.get("trailingEps")) and i["trailingEps"] < 0: neg.add("pe")
+    if fcf is not None and mcap:
+        if fcf > 0: Y["pfcf"] = mcap / (fcf * kx)
+        else: neg.add("pfcf")
+    if len(ebit) and (len(ic) or (len(debt_s) and len(eq_s))):  # ROIC = EBIT x (1 - imposto) / capital investido (média dos 2 últimos anos)
+        tr = float(min(max(tax.iloc[-1] / pre.iloc[-1], 0.05), 0.35)) if len(tax) and len(pre) and pre.iloc[-1] > 0 else 0.21
+        icv = ic if len(ic) else (debt_s + eq_s - cash_s.reindex(debt_s.index).fillna(0)).dropna(); icm = float(icv.iloc[-2:].mean()) if len(icv) else 0
+        if icm > 0: Y["roic"] = float(ebit.iloc[-1]) * (1 - tr) / icm * 100
+    Y["roa"] = pc(i.get("returnOnAssets"))
+    dr = i.get("dividendRate") if isn(i.get("dividendRate")) else i.get("trailingAnnualDividendRate")
+    if isn(dr) and sym.upper().endswith(".L"): dr = dr / 100  # Londres: dividendo em pence, preço em libras
+    Y["divy"] = float(dr) / price * 100 if isn(dr) and price else (0.0 if price else None); Y["payout"] = pc(i.get("payoutRatio"))
+    Y["revg"] = yoy(rev) if yoy(rev) is not None else pc(i.get("revenueGrowth")); Y["profg"] = yoy(ni) if yoy(ni) is not None else pc(i.get("earningsGrowth")); Y["epsg"] = yoy(eps)
+    Y["gm"] = pc(i.get("grossMargins")) if isn(i.get("grossMargins")) else (float(gp.iloc[-1] / rev.iloc[-1] * 100) if len(gp) and len(rev) else None)
+    Y["ebitdam"] = pc(i.get("ebitdaMargins")) if isn(i.get("ebitdaMargins")) else (float(ebs.iloc[-1] / rev.iloc[-1] * 100) if len(ebs) and len(rev) else None)
+    Y["pm"] = pc(i.get("profitMargins"))
+    if debt is not None and cash is not None and ebitda:
+        if ebitda > 0: Y["nde"] = (debt - cash) / ebitda
+        elif debt > cash: neg.add("nde")
+    Y["de"] = i["debtToEquity"] / 100 if isn(i.get("debtToEquity")) else (float(debt_s.iloc[-1] / eq_s.iloc[-1]) if len(debt_s) and len(eq_s) and eq_s.iloc[-1] != 0 else None)
+    A = _sa_stats(sym); m, src, warn = {}, {}, {}
+    for k, _, _ in AN_M:
+        y_, a_ = Y.get(k), A.get(k); y_ = float(y_) if isn(y_) else None
+        if y_ is not None: m[k], src[k] = y_, "Yahoo"
+        elif a_ is not None: m[k], src[k] = a_, "stockanalysis"
+        else: m[k] = None
+        if y_ is not None and a_ is not None and abs(y_ - a_) > 0.25 * max(abs(a_), 1.0): warn[k] = a_  # as duas fontes discordam mais de 25 %
+    sector = i.get("sector") or _sa_profile(sym).get("sector") or ""
+    return dict(sym=sym, name=i.get("longName") or i.get("shortName"), sector=sector, price=price, cur=cur, fc=fc, k=kx, m=m, src=src, warn=warn, neg=neg, fcf=fcf, sbc=sbc, shares=i.get("sharesOutstanding") or i.get("impliedSharesOutstanding"),
+        debt=debt, cash=cash, beta=i.get("beta"), target=i.get("targetMeanPrice"), hi52=i.get("fiftyTwoWeekHigh"), lo52=i.get("fiftyTwoWeekLow"), rev_cagr=cagr(rev), fcf_cagr=cagr(fcf_a),
+        fcf_hist=[(str(ix.year), float(v)) for ix, v in fcf_a.items()], ok=bool(i) or bool(A))
+
+def an_rate(k, v, sector, neg=()):
+    if sector == "Financial Services" and k in NA_FIN: return "n"
+    if v is None: return "r" if k in neg else "n"
+    d, df, ov = THR[k]; g, b = ov.get(sector, df)
+    if k in ("divy", "payout") and v == 0: return "n"
+    if (k in ("pe", "pfcf") and v <= 0) or (k == "payout" and v < 0) or (k == "de" and v < 0): return "r"
+    if k == "nde" and v < 0: return "g"  # caixa líquida
+    return ("g" if v <= g else "y" if v <= b else "r") if d == "lo" else ("g" if v >= g else "y" if v >= b else "r")
+
+def an_fmt(k, v, kind): return num(v, 1 if kind == "%" else 2, k in ("revg", "profg", "epsg")) + ("%" if kind == "%" else "x")
+
+def an_table(D, RT, SC):
+    lbl = {"pe": "prejuízo", "pfcf": "FCF<0", "nde": "EBITDA<0"}
+    h = "<tr><th>Ação</th>" + "".join(f"<th>{l}</th>" for _, l, _ in AN_M) + "<th>Nota</th></tr>"; body = ""
+    for s, d in D.items():
+        cells = ""
+        for k, _, kind in AN_M:
+            v, c = d["m"].get(k), RT[s][k]
+            txt = an_fmt(k, v, kind) if v is not None else (lbl[k] if k in d["neg"] and c == "r" else "—")
+            tt = f"Fonte: {d['src'].get(k, 'sem dados')}" + (f" · ⚠ o stockanalysis indica {num(d['warn'][k], 2)}" if k in d["warn"] else "") + (" · não aplicável a bancos/seguradoras" if c == "n" and d["sector"] == "Financial Services" and k in NA_FIN else "")
+            cells += f'<td><span class="ac {c}" title="{tt}">{txt}{" ⚠" if k in d["warn"] else ""}</span></td>'
+        sc = SC[s]; sc_c = "n" if sc is None else "g" if sc >= 70 else "y" if sc >= 45 else "r"
+        body += f'<tr><td class="nm"><b>{s}</b><br><small>{d["sector"] or "setor ?"}</small></td>{cells}<td><span class="ac {sc_c}"><b>{"—" if sc is None else f"{sc:.0f}"}</b></span></td></tr>'
+    css = "".join(f".ac.{k}{{background:{a};color:{b}}}" for k, (a, b) in AC.items())
+    return f'<style>.anw{{overflow-x:auto}}table.an{{border-collapse:separate;border-spacing:0 6px;font-size:.78rem;width:100%}}table.an th{{color:#6B6A8C;font-weight:600;padding:2px 6px;text-align:center;white-space:nowrap}}table.an td{{padding:2px 4px;text-align:center;white-space:nowrap}}td.nm{{text-align:left!important;padding-right:10px!important}}.ac{{display:inline-block;padding:5px 9px;border-radius:9px;font-weight:700;min-width:54px}}{css}</style><div class="anw"><table class="an">{h}{body}</table></div>'
+
+def an_text(d, rt):
+    lab = {k: l for k, l, _ in AN_M}; g, y, r = ([lab[k] for k in rt if rt[k] == c] for c in "gyr"); n = len(g) + len(y) + len(r); score = (len(g) + 0.5 * len(y)) / n * 100 if n else None
+    t = f"**{d['name'] or d['sym']}** · {d['sector'] or 'setor desconhecido'} · {n} de {len(AN_M)} métricas com dados (🟢 {len(g)} · 🟡 {len(y)} · 🔴 {len(r)})."
+    if g: t += " **Pontos fortes:** " + ", ".join(g) + "."
+    if r: t += " **Pontos fracos:** " + ", ".join(r) + "."
+    if d["price"] and d["hi52"] and d["lo52"] and d["hi52"] > d["lo52"]: t += f" Preço a {(d['price'] - d['lo52']) / (d['hi52'] - d['lo52']) * 100:.0f} % do intervalo das 52 semanas."
+    if d["target"] and d["price"]: t += f" Alvo médio dos analistas: {num(d['target'])} {d['cur']} ({num((d['target'] / d['price'] - 1) * 100, 1, True)} % face ao preço)."
+    if n < 8: t += " ⚠️ Poucos dados: a nota é pouco fiável."
+    return score, t
+
+def dcf_iv(f0, g1, g2, gt, r, nd, sh, n1=5, n2=5):
+    f, pv, rows = f0, 0.0, []
+    for y in range(1, n1 + n2 + 1):
+        f *= 1 + (g1 if y <= n1 else g2); p = f / (1 + r) ** y; pv += p; rows.append((y, f, p))
+    pvtv = f * (1 + gt) / (r - gt) / (1 + r) ** (n1 + n2)
+    return (pv + pvtv - nd) / sh, pv, pvtv, rows
+
+with t_an:
+    S.setdefault("watch", [])
+    held = [S["ymap"].get(t, t) for t in sorted({x["tk"] for x in S["tx"]}) if t not in LOOK and t not in ASSET_OVR and t not in S.get("etfextra", [])]
+    if "an_sel" not in st.session_state: st.session_state["an_sel"] = [x for x in held[:3]]
+    a1, a2, a3 = st.columns([3, 1, 1]); novos = a1.text_input("Adicionar outros símbolos do Yahoo (separados por vírgula)", placeholder="MSFT, KO, ASML.AS", key="an_new")
+    if a2.button("➕ Adicionar", width="stretch") and novos.strip():
+        add = [x.strip().upper() for x in novos.split(",") if x.strip()]; S["watch"] = sorted(set(S["watch"]) | set(add)); st.session_state["an_sel"] = sorted(set(st.session_state["an_sel"]) | set(add)); save(); st.rerun()
+    if a3.button("🗑️ Limpar extras", width="stretch"): S["watch"] = [x for x in S["watch"] if x in st.session_state["an_sel"]]; save(); st.rerun()
+    opts = sorted(set(held) | set(S["watch"]) | set(st.session_state["an_sel"])); sel = st.multiselect("Ações a analisar", opts, key="an_sel")
+    if not sel: st.info("Escolhe uma ou mais ações (as da tua carteira ou outras que adiciones acima).")
+    else:
+        with st.spinner("A recolher dados do Yahoo e do stockanalysis (a primeira vez demora)..."):
+            with cf.ThreadPoolExecutor(3) as ex: D = dict(zip(sel, ex.map(an_data, sel)))
+        D = {s: d for s, d in D.items() if d["ok"]}
+        if not D: st.warning("Não consegui obter dados agora. Tenta de novo dentro de uns minutos (🔄 Preços).")
+        else:
+            RT = {s: {k: an_rate(k, d["m"].get(k), d["sector"], d["neg"]) for k, _, _ in AN_M} for s, d in D.items()}; TX = {s: an_text(D[s], RT[s]) for s in D}; SC = {s: TX[s][0] for s in D}
+            st.markdown(an_table(D, RT, SC), unsafe_allow_html=True)
+            st.caption("🟢 bom · 🟡 aceitável · 🔴 fraco, comparado com limites do setor da empresa (um P/E de 25 é verde em tecnologia e vermelho em energia). Cinzento = sem dados ou não aplicável. Passa o rato por cima de cada valor para ver a fonte; ⚠ = Yahoo e stockanalysis divergem mais de 25 %. Crescimentos = último ano fiscal vs anterior; ROIC calculado com EBIT após impostos / capital investido médio; Net Debt/EBITDA usa a dívida total do Yahoo (inclui leasings).")
+            st.markdown("#### Análise rápida")
+            for s in D: st.markdown(TX[s][1])
+            # ---------- DCF ----------
+            st.markdown("#### 💰 DCF · vale a pena comprar?")
+            sy = st.selectbox("Ação para o DCF", list(D), key="dcf_sym"); d = D[sy]
+            if not d["price"] or not d["shares"]: st.warning("Faltam o preço ou o número de ações para este ativo.")
+            else:
+                fc, cur, kx = d["fc"], d["cur"], d["k"]; sc_ = SC[sy]
+                h_ = [f"receita {num(d['rev_cagr'], 1, True)} %/ano" if d["rev_cagr"] is not None else None, f"FCF {num(d['fcf_cagr'], 1, True)} %/ano" if d["fcf_cagr"] is not None else None]
+                st.caption(f"Dados de partida (Yahoo, em {fc}): FCF dos últimos 12 meses {num((d['fcf'] or 0) / 1e6, 0)} M · SBC {num((d['sbc'] or 0) / 1e6, 0)} M · beta {num(d['beta'] or 1, 2)}. Crescimento histórico: " + (" · ".join(x for x in h_ if x) or "sem dados") + ".")
+                sbc_on = st.checkbox("Subtrair a remuneração em ações (SBC) ao FCF (mais conservador; importante em tecnologia)", value=False, key=f"dcf_sbc_{sy}")
+                base = (d["fcf"] or 0.0) - ((d["sbc"] or 0.0) if sbc_on else 0.0); nd0 = ((d["debt"] or 0.0) - (d["cash"] or 0.0)) / 1e6
+                g0 = float(min(max(round((d["rev_cagr"] if d["rev_cagr"] is not None else 6.0) * 2) / 2, 2.0), 20.0)); r0 = float(min(max(round((4.2 + (d["beta"] or 1.0) * 5.0) * 2) / 2, 7.0), 12.0))
+                c1 = st.columns(3)
+                f0 = c1[0].number_input(f"FCF base ({fc}, milhões)", value=round(base / 1e6, 1), step=10.0, format="%.1f", key=f"dcf_f0_{sy}_{int(sbc_on)}", help="Pré-preenchido com o FCF dos últimos 12 meses; corrige-o se for atípico.")
+                nd = c1[1].number_input(f"Dívida líquida ({fc}, milhões; negativo = caixa líquida)", value=round(nd0, 1), step=10.0, format="%.1f", key=f"dcf_nd_{sy}")
+                sh = c1[2].number_input("Ações em circulação (milhões)", value=round(float(d["shares"]) / 1e6, 2), min_value=0.01, format="%.2f", key=f"dcf_sh_{sy}")
+                c2 = st.columns(5)
+                g1 = c2[0].number_input("Crescimento do FCF anos 1–5 (%)", value=g0, step=0.5, key=f"dcf_g1_{sy}") / 100; g2 = c2[1].number_input("Crescimento anos 6–10 (%)", value=round(g0) / 2, step=0.5, key=f"dcf_g2_{sy}") / 100
+                gt = c2[2].number_input("Crescimento perpétuo (%)", value=2.5, step=0.25, key=f"dcf_gt_{sy}") / 100; wr = c2[3].number_input("Taxa de desconto / WACC (%)", value=r0, step=0.5, key=f"dcf_r_{sy}", help="Pré-preenchido: 4,2 % + beta × 5 % (entre 7 e 12 %).") / 100
+                mos = c2[4].number_input("Margem de segurança (%)", value=20.0, min_value=0.0, max_value=60.0, step=5.0, key=f"dcf_m_{sy}") / 100
+                if wr <= gt + 0.005: st.error("A taxa de desconto tem de ser maior do que o crescimento perpétuo.")
+                elif f0 <= 0: st.error("Com FCF base negativo ou zero o DCF não faz sentido. Põe um FCF base normalizado (por exemplo, o valor que esperas daqui a uns anos) ou usa outro método.")
+                else:
+                    iv, pv, pvtv, rows = dcf_iv(f0, g1, g2, gt, wr, nd, sh); ivp = iv * kx; price = d["price"]; up = (ivp / price - 1) * 100; tvs = pvtv / (pv + pvtv) * 100
+                    cls, msg = (UP, "COMPRAR (preço abaixo do valor intrínseco com a margem de segurança)") if price <= ivp * (1 - mos) else ("#F59E0B", "JUSTO (abaixo do valor intrínseco, mas sem a margem de segurança)") if price <= ivp else (DN, "CARO face a este DCF")
+                    k = st.columns(4)
+                    k[0].markdown(card("Valor intrínseco / ação", f"{num(ivp)} {cur}", chip(up, f"{num(up, 1, True)} % vs preço"), cls), unsafe_allow_html=True); k[1].markdown(card("Preço atual", f"{num(price)} {cur}", "", "#6D5BF7"), unsafe_allow_html=True)
+                    k[2].markdown(card(f"Preço de compra com margem de {mos * 100:.0f} %", f"{num(ivp * (1 - mos))} {cur}", "", "#3B82F6"), unsafe_allow_html=True); k[3].markdown(card("Peso do valor terminal", f"{tvs:.0f} %", '<span class="chip nt">acima de 75 % = muito dependente do futuro distante</span>', "#94A3B8"), unsafe_allow_html=True)
+                    st.markdown(f"<div style='font-weight:800;font-size:1.15rem;color:{cls};margin:6px 0'>Veredito do DCF: {msg}</div>", unsafe_allow_html=True)
+                    sc3 = [("Pessimista (−3 p.p. crescimento, +1 p.p. WACC)", g1 - .03, g2 - .03, wr + .01), ("Base (os teus valores)", g1, g2, wr), ("Otimista (+3 p.p. crescimento, −1 p.p. WACC)", g1 + .03, g2 + .03, wr - .01)]; kk = st.columns(3)
+                    for col_, (nm_, a_, b_, r_) in zip(kk, sc3):
+                        if r_ > gt + 0.005: v_ = dcf_iv(f0, a_, b_, gt, r_, nd, sh)[0] * kx; col_.markdown(card(nm_, f"{num(v_)} {cur}", chip(v_ - price, f"{num((v_ / price - 1) * 100, 1, True)} % vs preço"), UP if v_ >= price else DN), unsafe_allow_html=True)
+                    lo_, hi_ = -0.2, 0.6; f_ = lambda g: dcf_iv(f0, g, g, gt, wr, nd, sh)[0] * kx
+                    if f_(hi_) < price: st.info("O preço atual exige um crescimento do FCF acima de 60 %/ano durante 10 anos (DCF inverso).")
+                    elif f_(lo_) > price: st.info("O preço atual está abaixo do valor mesmo com o FCF a cair 20 %/ano (DCF inverso).")
+                    else:
+                        for _ in range(40):
+                            mid = (lo_ + hi_) / 2
+                            if f_(mid) < price: lo_ = mid
+                            else: hi_ = mid
+                        st.info(f"**DCF inverso:** ao preço atual, o mercado está a descontar um crescimento do FCF de cerca de **{num(lo_ * 100, 1)} % ao ano durante 10 anos**. Compara com o que consideras realista.")
+                    fcf_h = d["fcf_hist"]; fig = go.Figure([go.Bar(x=[a for a, _ in fcf_h], y=[b / 1e6 for _, b in fcf_h], name="FCF histórico", marker_color="#94A3B8"), go.Bar(x=[f"+{y}" for y, _, _ in rows], y=[f for _, f, _ in rows], name="FCF projetado", marker_color="#6D5BF7")])
+                    st.plotly_chart(fig.update_layout(title=f"Fluxo de caixa livre ({fc}, milhões)", height=320, margin=dict(t=46, b=10), legend=dict(orientation="h", y=1.14), paper_bgcolor="rgba(0,0,0,0)"), width="stretch")
+                    rs, gs = [wr + x / 100 for x in (-2, -1, 0, 1, 2)], [gt + x / 100 for x in (-1, -.5, 0, .5, 1)]
+                    Sx = pd.DataFrame([[dcf_iv(f0, g1, g2, gg, rr, nd, sh)[0] * kx if rr > gg + 0.005 else np.nan for gg in gs] for rr in rs], index=[f"WACC {x * 100:.1f} %" for x in rs], columns=[f"g {x * 100:.2f} %" for x in gs])
+                    col_fn = lambda v: "" if pd.isna(v) else f"background-color:{'#DDF5E7' if price <= v * (1 - mos) else '#FEF3C7' if price <= v else '#FDE3E4'};color:#14142B"
+                    st.markdown(f"**Sensibilidade** (valor intrínseco por ação em {cur}; 🟢 compra com margem · 🟡 justo · 🔴 caro)"); st.dataframe(styler_map(Sx.style.format("{:.2f}", na_rep="—"), col_fn, list(Sx.columns)), width="stretch")
+                    if sc_ is not None: st.markdown(f"**Conclusão:** qualidade {'alta' if sc_ >= 70 else 'média' if sc_ >= 45 else 'fraca'} ({sc_:.0f}/100) e valorização {'atrativa' if cls == UP else 'razoável' if cls == '#F59E0B' else 'cara'} segundo o DCF. " + ("Boa combinação: empresa sólida a preço com margem de segurança." if sc_ >= 70 and cls == UP else "Empresa de qualidade, mas o preço já reflete isso: pode valer a pena esperar por um preço melhor." if sc_ >= 70 else "Preço atrativo, mas a qualidade é só média/fraca: confirma se o desconto não é uma armadilha (value trap)." if cls == UP else "Sem sinal claro de compra com estes pressupostos."))
+                    st.caption(f"Método: FCF projetado 10 anos (crescimento por fases), descontado ao WACC, mais valor terminal de Gordon; menos dívida líquida, a dividir pelas ações. Pagamentos a meio do ano e interesses minoritários não são considerados. Montantes das demonstrações em {fc}, convertidos para {cur}. O resultado depende muito dos pressupostos (vê a tabela de sensibilidade). Não é aconselhamento financeiro.")
 with top:
     b1, b2, b7, b3, b4, b5, b6, _ = st.columns([1.1, 1.3, 1.4, 0.9, 1.5, 2.0, 1.4, 0.2]); b6.toggle("🌙 Tema escuro", key="dark", on_change=lambda: st.query_params.update({"tema": "escuro" if st.session_state["dark"] else "claro"})); b4.toggle("Pré/pós-mercado", value=True, key="ext_on"); b5.toggle("Custo ao câmbio da compra", value=True, key="cost_hist")
     if b1.button("➕ Transação", type="primary", width="stretch"): dlg_add()
