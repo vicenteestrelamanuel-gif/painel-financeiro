@@ -1167,13 +1167,13 @@ with t1:
         if pie_f != "Todas": st.markdown(f'<span class="chip nt">{pie_f}</span>{chip(V - C, f"{num(V)} €  ·  {num(V - C, 2, True)} €  ·  {num((V / C - 1) * 100 if C else 0, 2, True)} %")}', unsafe_allow_html=True)
         scope = [t for t in S["tx"] if (t["pie"] == pie_f if pie_f != "Todas" and grp.startswith("Sep") else t["pie"] in open_pies)]; col = pcol(pie_f) if pie_f != "Todas" else "#6D5BF7"
         with st.spinner("A calcular estatísticas..."): ps = pie_stats(tl_of("sel:" + pie_f, scope), scope)
-        dcol = lambda v: UP if v >= 0 else DN; big = df.iloc[0]; dt_ = lambda d_: f'<span class="chip nt">{d_.day}/{d_.month}/{d_.year}</span>'; items = []
+        dcol = lambda v: UP if v >= 0 else DN; bigp = df.iloc[0]; dt_ = lambda d_: f'<span class="chip nt">{d_.day}/{d_.month}/{d_.year}</span>'; items = []
         if pie_f != "Todas":  # numa pie escolhida mostra o valor e o investido dela; com "Todas" já estão no painel de cima
             items += [("Valor atual", num(V) + " €", chip(V - C, f"{num(V - C, 2, True)} €  ·  {num((V / C - 1) * 100 if C else 0, 2, True)} %"), col), ("Valor investido", num(C) + " €", f'<span class="chip nt">{len(df)} posições</span>', col)]
         if ps:
             items += [("Variação do dia", num(ps["last"], 2, True) + " %", chip(ps["chg"], num(ps["chg"], 2, True) + " €"), dcol(ps["last"])), ("Máx. drawdown", num(ps["mdd"], 2) + " %", f'<span class="chip nt">atual {num(ps["cur_dd"], 2)} %</span>', DN),
                 ("Melhor dia", num(ps["best"][1], 2, True) + " %", dt_(ps["best"][0]), UP), ("Pior dia", num(ps["worst"][1], 2, True) + " %", dt_(ps["worst"][0]), DN),
-                ("Volatilidade anual", num(ps["vol"], 1) + " %", '<span class="chip nt">oscilação diária × √252</span>', col), ("Maior posição", big["Ativo"], f'<span class="chip nt">{num(big["Valor €"] / V * 100 if V else 0, 1)} % da {"pie" if pie_f != "Todas" else "carteira"}</span>', col)]
+                ("Volatilidade anual", num(ps["vol"], 1) + " %", '<span class="chip nt">oscilação diária × √252</span>', col), ("Maior posição", bigp["Ativo"], f'<span class="chip nt">{num(bigp["Valor €"] / V * 100 if V else 0, 1)} % da {"pie" if pie_f != "Todas" else "carteira"}</span>', col)]
         n_ = 4 if pie_f != "Todas" else 3
         for i_ in range(0, len(items), n_):
             for c_, it_ in zip(st.columns(n_), items[i_:i_ + n_]): c_.markdown(card(*it_), unsafe_allow_html=True)
@@ -1674,29 +1674,56 @@ def _sa_stats(sym):
     except Exception: pass
     return out
 
-@st.cache_data(ttl=21600, show_spinner=False)
-def an_data(sym):
+def _an_build(sym):
     """Métricas de uma ação: Yahoo (info + demonstrações financeiras) primeiro, stockanalysis para preencher o que falta e para verificar."""
-    try: i = dict(yf.Ticker(sym).info or {})
-    except Exception: i = {}
+    tkr = yf.Ticker(sym); i = {}
+    for _try in range(2):  # o .info do Yahoo falha muitas vezes (limite de pedidos): tenta duas vezes
+        try: i = dict(tkr.info or {})
+        except Exception: i = {}
+        if i.get("quoteType") or i.get("regularMarketPrice") or i.get("currentPrice"): break
+        time.sleep(1.5)
+    try: fi = tkr.fast_info
+    except Exception: fi = None
+    fget = lambda k: (lambda v: v if isn(v) else None)(fi[k]) if fi is not None and _fi_has(fi, k) else None
     FD = fin_data(sym); I, CF, BS, CFq = FD.get("ia"), FD.get("cfa"), FD.get("bsa"), FD.get("cfq")
     price, cur = quote(sym)
-    if price is None: price, cur = i.get("currentPrice") or i.get("regularMarketPrice"), i.get("currency")
+    if price is None:  # preço: info > histórico recente
+        price, cur = i.get("currentPrice") or i.get("regularMarketPrice"), i.get("currency")
+        if price is None:
+            try:
+                hh = tkr.history(period="5d")["Close"].dropna(); price = float(hh.iloc[-1]) if len(hh) else None; cur = cur or (fi["currency"] if fi is not None else None)
+            except Exception: pass
+        if price is not None and cur == "GBp": price, cur = price / 100, "GBP"
     fc = i.get("financialCurrency") or cur; kx = 1.0
     if fc and cur and fc != cur: kx = quote(f"{fc}{cur}=X")[0] or 1.0  # câmbio moeda das demonstrações -> moeda de cotação
     rev, ni, eps = frow(I, ["Total Revenue", "Operating Revenue"]), frow(I, ["Net Income", "Net Income Common Stockholders"]), frow(I, ["Diluted EPS", "Basic EPS"])
     gp, ebit, pre, tax = frow(I, ["Gross Profit"]), frow(I, ["EBIT", "Operating Income"]), frow(I, ["Pretax Income"]), frow(I, ["Tax Provision"]); ebs = frow(I, ["EBITDA", "Normalized EBITDA"])
     fcf_a, sbc_a = frow(CF, ["Free Cash Flow"]), frow(CF, ["Stock Based Compensation"]); fq, sq = frow(CFq, ["Free Cash Flow"]), frow(CFq, ["Stock Based Compensation"])
     ic = frow(BS, ["Invested Capital"]); debt_s, eq_s, cash_s = frow(BS, ["Total Debt"]), frow(BS, ["Stockholders Equity", "Common Stock Equity"]), frow(BS, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
+    sh_bs = frow(BS, ["Ordinary Shares Number", "Share Issued"])
     fcf = float(fq.iloc[-4:].sum()) if len(fq) >= 4 else (float(fcf_a.iloc[-1]) if len(fcf_a) else i.get("freeCashflow"))
     sbc = float(sq.iloc[-4:].sum()) if len(sq) >= 4 else (float(sbc_a.iloc[-1]) if len(sbc_a) else None)
     yoy = lambda s_: float((s_.iloc[-1] / s_.iloc[-2] - 1) * 100) if len(s_) >= 2 and s_.iloc[-2] > 0 else None
     cagr = lambda s_: float(((s_.iloc[-1] / s_.iloc[0]) ** (1 / (len(s_) - 1)) - 1) * 100) if len(s_) >= 3 and s_.iloc[0] > 0 and s_.iloc[-1] > 0 else None
     pc = lambda x: float(x) * 100 if isn(x) else None
     debt = i.get("totalDebt") if isn(i.get("totalDebt")) else (float(debt_s.iloc[-1]) if len(debt_s) else None); cash = i.get("totalCash") if isn(i.get("totalCash")) else (float(cash_s.iloc[-1]) if len(cash_s) else None)
-    ebitda = i.get("ebitda") if isn(i.get("ebitda")) else (float(ebs.iloc[-1]) if len(ebs) else None); mcap = i.get("marketCap"); neg = set(); Y = {}
+    ebitda = i.get("ebitda") if isn(i.get("ebitda")) else (float(ebs.iloc[-1]) if len(ebs) else None)
+    mcap = i.get("marketCap") if isn(i.get("marketCap")) else fget("marketCap")
+    if mcap is None and fi is not None:
+        try: mcap = float(fi["market_cap"])
+        except Exception: pass
+    # número de ações: info > fast_info > balanço > capitalização/preço > lucro líquido/EPS
+    shares = next((float(x) for x in (i.get("sharesOutstanding"), i.get("impliedSharesOutstanding")) if isn(x) and x > 0), None)
+    if shares is None and fi is not None:
+        try: shares = float(fi["shares"]) if isn(fi["shares"]) and fi["shares"] > 0 else None
+        except Exception: pass
+    if shares is None and len(sh_bs) and sh_bs.iloc[-1] > 0: shares = float(sh_bs.iloc[-1])
+    if shares is None and mcap and price: shares = float(mcap) / float(price)
+    if shares is None and len(ni) and len(eps) and eps.iloc[-1]: shares = abs(float(ni.iloc[-1] / eps.iloc[-1]))
+    neg = set(); Y = {}
     Y["pe"] = i.get("trailingPE") if isn(i.get("trailingPE")) and i["trailingPE"] > 0 else None
     if Y["pe"] is None and isn(i.get("trailingEps")) and i["trailingEps"] < 0: neg.add("pe")
+    if Y["pe"] is None and price and len(eps) and eps.iloc[-1] > 0 and kx: Y["pe"] = price / (float(eps.iloc[-1]) * kx)
     if fcf is not None and mcap:
         if fcf > 0: Y["pfcf"] = mcap / (fcf * kx)
         else: neg.add("pfcf")
@@ -1724,9 +1751,26 @@ def an_data(sym):
         else: m[k] = None
         if y_ is not None and a_ is not None and abs(y_ - a_) > 0.25 * max(abs(a_), 1.0): warn[k] = a_  # as duas fontes discordam mais de 25 %
     sector = i.get("sector") or _sa_profile(sym).get("sector") or ""
-    return dict(sym=sym, name=i.get("longName") or i.get("shortName"), sector=sector, price=price, cur=cur, fc=fc, k=kx, m=m, src=src, warn=warn, neg=neg, fcf=fcf, sbc=sbc, shares=i.get("sharesOutstanding") or i.get("impliedSharesOutstanding"),
+    return dict(sym=sym, name=i.get("longName") or i.get("shortName"), sector=sector, price=price, cur=cur, fc=fc, k=kx, m=m, src=src, warn=warn, neg=neg, fcf=fcf, sbc=sbc, shares=shares,
         debt=debt, cash=cash, beta=i.get("beta"), target=i.get("targetMeanPrice"), hi52=i.get("fiftyTwoWeekHigh"), lo52=i.get("fiftyTwoWeekLow"), rev_cagr=cagr(rev), fcf_cagr=cagr(fcf_a),
-        fcf_hist=[(str(ix.year), float(v)) for ix, v in fcf_a.items()], ok=bool(i) or bool(A))
+        fcf_hist=[(str(ix.year), float(v)) for ix, v in fcf_a.items()], ok=bool(i) or bool(A) or price is not None)
+
+def _fi_has(fi, k):
+    try: fi[k]; return True
+    except Exception: return False
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _an_cached(sym):
+    d = _an_build(sym)
+    if not d["price"] or not d["shares"] or not d["m"] or all(v is None for v in d["m"].values()):  # resposta incompleta (Yahoo a limitar): levanta erro para NÃO ficar em cache
+        raise ValueError("dados incompletos")
+    return d
+
+def an_data(sym):
+    try: return _an_cached(sym)
+    except Exception:
+        try: return _an_build(sym)
+        except Exception: return dict(ok=False)
 
 def an_rate(k, v, sector, neg=()):
     if sector == "Financial Services" and k in NA_FIN: return "n"
@@ -1784,7 +1828,8 @@ with t_an:
     else:
         with st.spinner("A recolher dados do Yahoo e do stockanalysis (a primeira vez demora)..."):
             with cf.ThreadPoolExecutor(3) as ex: D = dict(zip(sel, ex.map(an_data, sel)))
-        D = {s: d for s, d in D.items() if d["ok"]}
+        falhou = [s for s, d in D.items() if not d.get("ok")]; D = {s: d for s, d in D.items() if d.get("ok")}
+        if falhou: st.warning("Sem dados agora para: " + ", ".join(falhou) + ". O Yahoo costuma limitar pedidos; espera uns minutos e carrega em 🔄 Preços.")
         if not D: st.warning("Não consegui obter dados agora. Tenta de novo dentro de uns minutos (🔄 Preços).")
         else:
             RT = {s: {k: an_rate(k, d["m"].get(k), d["sector"], d["neg"]) for k, _, _ in AN_M} for s, d in D.items()}; TX = {s: an_text(D[s], RT[s]) for s in D}; SC = {s: TX[s][0] for s in D}
@@ -1795,51 +1840,52 @@ with t_an:
             # ---------- DCF ----------
             st.markdown("#### 💰 DCF · vale a pena comprar?")
             sy = st.selectbox("Ação para o DCF", list(D), key="dcf_sym"); d = D[sy]
-            if not d["price"] or not d["shares"]: st.warning("Faltam o preço ou o número de ações para este ativo.")
+            fc, kx = d["fc"] or d["cur"] or "", d["k"]; cur = d["cur"] or fc or ""; sc_ = SC[sy]
+            h_ = [f"receita {num(d['rev_cagr'], 1, True)} %/ano" if d["rev_cagr"] is not None else None, f"FCF {num(d['fcf_cagr'], 1, True)} %/ano" if d["fcf_cagr"] is not None else None]
+            st.caption(f"Dados de partida (Yahoo, em {fc}): FCF dos últimos 12 meses {num((d['fcf'] or 0) / 1e6, 0)} M · SBC {num((d['sbc'] or 0) / 1e6, 0)} M · beta {num(d['beta'] or 1, 2)}. Crescimento histórico: " + (" · ".join(x for x in h_ if x) or "sem dados") + ".")
+            sbc_on = st.checkbox("Subtrair a remuneração em ações (SBC) ao FCF (mais conservador; importante em tecnologia)", value=False, key=f"dcf_sbc_{sy}")
+            base = (d["fcf"] or 0.0) - ((d["sbc"] or 0.0) if sbc_on else 0.0); nd0 = ((d["debt"] or 0.0) - (d["cash"] or 0.0)) / 1e6
+            g0 = float(min(max(round((d["rev_cagr"] if d["rev_cagr"] is not None else 6.0) * 2) / 2, 2.0), 20.0)); r0 = float(min(max(round((4.2 + (d["beta"] or 1.0) * 5.0) * 2) / 2, 7.0), 12.0))
+            c1 = st.columns(4)
+            f0 = c1[0].number_input(f"FCF base ({fc}, milhões)", value=round(base / 1e6, 1), step=10.0, format="%.1f", key=f"dcf_f0_{sy}_{int(sbc_on)}", help="Pré-preenchido com o FCF dos últimos 12 meses; corrige-o se for atípico.")
+            nd = c1[1].number_input(f"Dívida líquida ({fc}, milhões; negativo = caixa líquida)", value=round(nd0, 1), step=10.0, format="%.1f", key=f"dcf_nd_{sy}")
+            sh = c1[2].number_input("Ações em circulação (milhões)", value=round(float(d["shares"] or 0) / 1e6, 2), min_value=0.0, format="%.2f", key=f"dcf_sh_{sy}", help="Se vier a 0, o Yahoo não deu o número de ações: escreve-o à mão.")
+            price = c1[3].number_input(f"Preço atual ({cur})", value=round(float(d["price"] or 0), 2), min_value=0.0, format="%.2f", key=f"dcf_px_{sy}", help="Se vier a 0, escreve o preço à mão.")
+            c2 = st.columns(5)
+            g1 = c2[0].number_input("Crescimento do FCF anos 1–5 (%)", value=g0, step=0.5, key=f"dcf_g1_{sy}") / 100; g2 = c2[1].number_input("Crescimento anos 6–10 (%)", value=round(g0) / 2, step=0.5, key=f"dcf_g2_{sy}") / 100
+            gt = c2[2].number_input("Crescimento perpétuo (%)", value=2.5, step=0.25, key=f"dcf_gt_{sy}") / 100; wr = c2[3].number_input("Taxa de desconto / WACC (%)", value=r0, step=0.5, key=f"dcf_r_{sy}", help="Pré-preenchido: 4,2 % + beta × 5 % (entre 7 e 12 %).") / 100
+            mos = c2[4].number_input("Margem de segurança (%)", value=20.0, min_value=0.0, max_value=60.0, step=5.0, key=f"dcf_m_{sy}") / 100
+            if sh <= 0 or price <= 0: st.warning("Falta o número de ações ou o preço: preenche os campos acima (o Yahoo não os devolveu).")
+            elif wr <= gt + 0.005: st.error("A taxa de desconto tem de ser maior do que o crescimento perpétuo.")
+            elif f0 <= 0: st.error("Com FCF base negativo ou zero o DCF não faz sentido. Põe um FCF base normalizado (por exemplo, o valor que esperas daqui a uns anos) ou usa outro método.")
             else:
-                fc, cur, kx = d["fc"], d["cur"], d["k"]; sc_ = SC[sy]
-                h_ = [f"receita {num(d['rev_cagr'], 1, True)} %/ano" if d["rev_cagr"] is not None else None, f"FCF {num(d['fcf_cagr'], 1, True)} %/ano" if d["fcf_cagr"] is not None else None]
-                st.caption(f"Dados de partida (Yahoo, em {fc}): FCF dos últimos 12 meses {num((d['fcf'] or 0) / 1e6, 0)} M · SBC {num((d['sbc'] or 0) / 1e6, 0)} M · beta {num(d['beta'] or 1, 2)}. Crescimento histórico: " + (" · ".join(x for x in h_ if x) or "sem dados") + ".")
-                sbc_on = st.checkbox("Subtrair a remuneração em ações (SBC) ao FCF (mais conservador; importante em tecnologia)", value=False, key=f"dcf_sbc_{sy}")
-                base = (d["fcf"] or 0.0) - ((d["sbc"] or 0.0) if sbc_on else 0.0); nd0 = ((d["debt"] or 0.0) - (d["cash"] or 0.0)) / 1e6
-                g0 = float(min(max(round((d["rev_cagr"] if d["rev_cagr"] is not None else 6.0) * 2) / 2, 2.0), 20.0)); r0 = float(min(max(round((4.2 + (d["beta"] or 1.0) * 5.0) * 2) / 2, 7.0), 12.0))
-                c1 = st.columns(3)
-                f0 = c1[0].number_input(f"FCF base ({fc}, milhões)", value=round(base / 1e6, 1), step=10.0, format="%.1f", key=f"dcf_f0_{sy}_{int(sbc_on)}", help="Pré-preenchido com o FCF dos últimos 12 meses; corrige-o se for atípico.")
-                nd = c1[1].number_input(f"Dívida líquida ({fc}, milhões; negativo = caixa líquida)", value=round(nd0, 1), step=10.0, format="%.1f", key=f"dcf_nd_{sy}")
-                sh = c1[2].number_input("Ações em circulação (milhões)", value=round(float(d["shares"]) / 1e6, 2), min_value=0.01, format="%.2f", key=f"dcf_sh_{sy}")
-                c2 = st.columns(5)
-                g1 = c2[0].number_input("Crescimento do FCF anos 1–5 (%)", value=g0, step=0.5, key=f"dcf_g1_{sy}") / 100; g2 = c2[1].number_input("Crescimento anos 6–10 (%)", value=round(g0) / 2, step=0.5, key=f"dcf_g2_{sy}") / 100
-                gt = c2[2].number_input("Crescimento perpétuo (%)", value=2.5, step=0.25, key=f"dcf_gt_{sy}") / 100; wr = c2[3].number_input("Taxa de desconto / WACC (%)", value=r0, step=0.5, key=f"dcf_r_{sy}", help="Pré-preenchido: 4,2 % + beta × 5 % (entre 7 e 12 %).") / 100
-                mos = c2[4].number_input("Margem de segurança (%)", value=20.0, min_value=0.0, max_value=60.0, step=5.0, key=f"dcf_m_{sy}") / 100
-                if wr <= gt + 0.005: st.error("A taxa de desconto tem de ser maior do que o crescimento perpétuo.")
-                elif f0 <= 0: st.error("Com FCF base negativo ou zero o DCF não faz sentido. Põe um FCF base normalizado (por exemplo, o valor que esperas daqui a uns anos) ou usa outro método.")
+                iv, pv, pvtv, rows = dcf_iv(f0, g1, g2, gt, wr, nd, sh); ivp = iv * kx; up = (ivp / price - 1) * 100; tvs = pvtv / (pv + pvtv) * 100
+                cls, msg = (UP, "COMPRAR (preço abaixo do valor intrínseco com a margem de segurança)") if price <= ivp * (1 - mos) else ("#F59E0B", "JUSTO (abaixo do valor intrínseco, mas sem a margem de segurança)") if price <= ivp else (DN, "CARO face a este DCF")
+                k = st.columns(4)
+                k[0].markdown(card("Valor intrínseco / ação", f"{num(ivp)} {cur}", chip(up, f"{num(up, 1, True)} % vs preço"), cls), unsafe_allow_html=True); k[1].markdown(card("Preço atual", f"{num(price)} {cur}", "", "#6D5BF7"), unsafe_allow_html=True)
+                k[2].markdown(card(f"Preço de compra com margem de {mos * 100:.0f} %", f"{num(ivp * (1 - mos))} {cur}", "", "#3B82F6"), unsafe_allow_html=True); k[3].markdown(card("Peso do valor terminal", f"{tvs:.0f} %", '<span class="chip nt">acima de 75 % = muito dependente do futuro distante</span>', "#94A3B8"), unsafe_allow_html=True)
+                st.markdown(f"<div style='font-weight:800;font-size:1.15rem;color:{cls};margin:6px 0'>Veredito do DCF: {msg}</div>", unsafe_allow_html=True)
+                sc3 = [("Pessimista (−3 p.p. crescimento, +1 p.p. WACC)", g1 - .03, g2 - .03, wr + .01), ("Base (os teus valores)", g1, g2, wr), ("Otimista (+3 p.p. crescimento, −1 p.p. WACC)", g1 + .03, g2 + .03, wr - .01)]; kk = st.columns(3)
+                for col_, (nm_, a_, b_, r_) in zip(kk, sc3):
+                    if r_ > gt + 0.005: v_ = dcf_iv(f0, a_, b_, gt, r_, nd, sh)[0] * kx; col_.markdown(card(nm_, f"{num(v_)} {cur}", chip(v_ - price, f"{num((v_ / price - 1) * 100, 1, True)} % vs preço"), UP if v_ >= price else DN), unsafe_allow_html=True)
+                lo_, hi_ = -0.2, 0.6; f_ = lambda g: dcf_iv(f0, g, g, gt, wr, nd, sh)[0] * kx
+                if f_(hi_) < price: st.info("O preço atual exige um crescimento do FCF acima de 60 %/ano durante 10 anos (DCF inverso).")
+                elif f_(lo_) > price: st.info("O preço atual está abaixo do valor mesmo com o FCF a cair 20 %/ano (DCF inverso).")
                 else:
-                    iv, pv, pvtv, rows = dcf_iv(f0, g1, g2, gt, wr, nd, sh); ivp = iv * kx; price = d["price"]; up = (ivp / price - 1) * 100; tvs = pvtv / (pv + pvtv) * 100
-                    cls, msg = (UP, "COMPRAR (preço abaixo do valor intrínseco com a margem de segurança)") if price <= ivp * (1 - mos) else ("#F59E0B", "JUSTO (abaixo do valor intrínseco, mas sem a margem de segurança)") if price <= ivp else (DN, "CARO face a este DCF")
-                    k = st.columns(4)
-                    k[0].markdown(card("Valor intrínseco / ação", f"{num(ivp)} {cur}", chip(up, f"{num(up, 1, True)} % vs preço"), cls), unsafe_allow_html=True); k[1].markdown(card("Preço atual", f"{num(price)} {cur}", "", "#6D5BF7"), unsafe_allow_html=True)
-                    k[2].markdown(card(f"Preço de compra com margem de {mos * 100:.0f} %", f"{num(ivp * (1 - mos))} {cur}", "", "#3B82F6"), unsafe_allow_html=True); k[3].markdown(card("Peso do valor terminal", f"{tvs:.0f} %", '<span class="chip nt">acima de 75 % = muito dependente do futuro distante</span>', "#94A3B8"), unsafe_allow_html=True)
-                    st.markdown(f"<div style='font-weight:800;font-size:1.15rem;color:{cls};margin:6px 0'>Veredito do DCF: {msg}</div>", unsafe_allow_html=True)
-                    sc3 = [("Pessimista (−3 p.p. crescimento, +1 p.p. WACC)", g1 - .03, g2 - .03, wr + .01), ("Base (os teus valores)", g1, g2, wr), ("Otimista (+3 p.p. crescimento, −1 p.p. WACC)", g1 + .03, g2 + .03, wr - .01)]; kk = st.columns(3)
-                    for col_, (nm_, a_, b_, r_) in zip(kk, sc3):
-                        if r_ > gt + 0.005: v_ = dcf_iv(f0, a_, b_, gt, r_, nd, sh)[0] * kx; col_.markdown(card(nm_, f"{num(v_)} {cur}", chip(v_ - price, f"{num((v_ / price - 1) * 100, 1, True)} % vs preço"), UP if v_ >= price else DN), unsafe_allow_html=True)
-                    lo_, hi_ = -0.2, 0.6; f_ = lambda g: dcf_iv(f0, g, g, gt, wr, nd, sh)[0] * kx
-                    if f_(hi_) < price: st.info("O preço atual exige um crescimento do FCF acima de 60 %/ano durante 10 anos (DCF inverso).")
-                    elif f_(lo_) > price: st.info("O preço atual está abaixo do valor mesmo com o FCF a cair 20 %/ano (DCF inverso).")
-                    else:
-                        for _ in range(40):
-                            mid = (lo_ + hi_) / 2
-                            if f_(mid) < price: lo_ = mid
-                            else: hi_ = mid
-                        st.info(f"**DCF inverso:** ao preço atual, o mercado está a descontar um crescimento do FCF de cerca de **{num(lo_ * 100, 1)} % ao ano durante 10 anos**. Compara com o que consideras realista.")
-                    fcf_h = d["fcf_hist"]; fig = go.Figure([go.Bar(x=[a for a, _ in fcf_h], y=[b / 1e6 for _, b in fcf_h], name="FCF histórico", marker_color="#94A3B8"), go.Bar(x=[f"+{y}" for y, _, _ in rows], y=[f for _, f, _ in rows], name="FCF projetado", marker_color="#6D5BF7")])
-                    st.plotly_chart(fig.update_layout(title=f"Fluxo de caixa livre ({fc}, milhões)", height=320, margin=dict(t=46, b=10), legend=dict(orientation="h", y=1.14), paper_bgcolor="rgba(0,0,0,0)"), width="stretch")
-                    rs, gs = [wr + x / 100 for x in (-2, -1, 0, 1, 2)], [gt + x / 100 for x in (-1, -.5, 0, .5, 1)]
-                    Sx = pd.DataFrame([[dcf_iv(f0, g1, g2, gg, rr, nd, sh)[0] * kx if rr > gg + 0.005 else np.nan for gg in gs] for rr in rs], index=[f"WACC {x * 100:.1f} %" for x in rs], columns=[f"g {x * 100:.2f} %" for x in gs])
-                    col_fn = lambda v: "" if pd.isna(v) else f"background-color:{'#DDF5E7' if price <= v * (1 - mos) else '#FEF3C7' if price <= v else '#FDE3E4'};color:#14142B"
-                    st.markdown(f"**Sensibilidade** (valor intrínseco por ação em {cur}; 🟢 compra com margem · 🟡 justo · 🔴 caro)"); st.dataframe(styler_map(Sx.style.format("{:.2f}", na_rep="—"), col_fn, list(Sx.columns)), width="stretch")
-                    if sc_ is not None: st.markdown(f"**Conclusão:** qualidade {'alta' if sc_ >= 70 else 'média' if sc_ >= 45 else 'fraca'} ({sc_:.0f}/100) e valorização {'atrativa' if cls == UP else 'razoável' if cls == '#F59E0B' else 'cara'} segundo o DCF. " + ("Boa combinação: empresa sólida a preço com margem de segurança." if sc_ >= 70 and cls == UP else "Empresa de qualidade, mas o preço já reflete isso: pode valer a pena esperar por um preço melhor." if sc_ >= 70 else "Preço atrativo, mas a qualidade é só média/fraca: confirma se o desconto não é uma armadilha (value trap)." if cls == UP else "Sem sinal claro de compra com estes pressupostos."))
-                    st.caption(f"Método: FCF projetado 10 anos (crescimento por fases), descontado ao WACC, mais valor terminal de Gordon; menos dívida líquida, a dividir pelas ações. Pagamentos a meio do ano e interesses minoritários não são considerados. Montantes das demonstrações em {fc}, convertidos para {cur}. O resultado depende muito dos pressupostos (vê a tabela de sensibilidade). Não é aconselhamento financeiro.")
+                    for _ in range(40):
+                        mid = (lo_ + hi_) / 2
+                        if f_(mid) < price: lo_ = mid
+                        else: hi_ = mid
+                    st.info(f"**DCF inverso:** ao preço atual, o mercado está a descontar um crescimento do FCF de cerca de **{num(lo_ * 100, 1)} % ao ano durante 10 anos**. Compara com o que consideras realista.")
+                fcf_h = d["fcf_hist"]; fig = go.Figure([go.Bar(x=[a for a, _ in fcf_h], y=[b / 1e6 for _, b in fcf_h], name="FCF histórico", marker_color="#94A3B8"), go.Bar(x=[f"+{y}" for y, _, _ in rows], y=[f for _, f, _ in rows], name="FCF projetado", marker_color="#6D5BF7")])
+                st.plotly_chart(fig.update_layout(title=f"Fluxo de caixa livre ({fc}, milhões)", height=320, margin=dict(t=46, b=10), legend=dict(orientation="h", y=1.14), paper_bgcolor="rgba(0,0,0,0)"), width="stretch")
+                rs, gs = [wr + x / 100 for x in (-2, -1, 0, 1, 2)], [gt + x / 100 for x in (-1, -.5, 0, .5, 1)]
+                Sx = pd.DataFrame([[dcf_iv(f0, g1, g2, gg, rr, nd, sh)[0] * kx if rr > gg + 0.005 else np.nan for gg in gs] for rr in rs], index=[f"WACC {x * 100:.1f} %" for x in rs], columns=[f"g {x * 100:.2f} %" for x in gs])
+                col_fn = lambda v: "" if pd.isna(v) else f"background-color:{'#DDF5E7' if price <= v * (1 - mos) else '#FEF3C7' if price <= v else '#FDE3E4'};color:#14142B"
+                st.markdown(f"**Sensibilidade** (valor intrínseco por ação em {cur}; 🟢 compra com margem · 🟡 justo · 🔴 caro)"); st.dataframe(styler_map(Sx.style.format("{:.2f}", na_rep="—"), col_fn, list(Sx.columns)), width="stretch")
+                if sc_ is not None: st.markdown(f"**Conclusão:** qualidade {'alta' if sc_ >= 70 else 'média' if sc_ >= 45 else 'fraca'} ({sc_:.0f}/100) e valorização {'atrativa' if cls == UP else 'razoável' if cls == '#F59E0B' else 'cara'} segundo o DCF. " + ("Boa combinação: empresa sólida a preço com margem de segurança." if sc_ >= 70 and cls == UP else "Empresa de qualidade, mas o preço já reflete isso: pode valer a pena esperar por um preço melhor." if sc_ >= 70 else "Preço atrativo, mas a qualidade é só média/fraca: confirma se o desconto não é uma armadilha (value trap)." if cls == UP else "Sem sinal claro de compra com estes pressupostos."))
+                st.caption(f"Método: FCF projetado 10 anos (crescimento por fases), descontado ao WACC, mais valor terminal de Gordon; menos dívida líquida, a dividir pelas ações. Pagamentos a meio do ano e interesses minoritários não são considerados. Montantes das demonstrações em {fc}, convertidos para {cur}. O resultado depende muito dos pressupostos (vê a tabela de sensibilidade). Não é aconselhamento financeiro.")
+
 with top:
     b1, b2, b7, b3, b4, b5, b6, _ = st.columns([1.1, 1.3, 1.4, 0.9, 1.5, 2.0, 1.4, 0.2]); b6.toggle("🌙 Tema escuro", key="dark", on_change=lambda: st.query_params.update({"tema": "escuro" if st.session_state["dark"] else "claro"})); b4.toggle("Pré/pós-mercado", value=True, key="ext_on"); b5.toggle("Custo ao câmbio da compra", value=True, key="cost_hist")
     if b1.button("➕ Transação", type="primary", width="stretch"): dlg_add()
