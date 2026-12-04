@@ -1815,8 +1815,102 @@ def dcf_iv(f0, g1, g2, gt, r, nd, sh, n1=5, n2=5):
     pvtv = f * (1 + gt) / (r - gt) / (1 + r) ** (n1 + n2)
     return (pv + pvtv - nd) / sh, pv, pvtv, rows
 
+# ---- guia de screener por setor / indústria (usa os limiares THR do semáforo)
+SCR_WHY = {"pe": "Preço pago por cada € de lucro", "pfcf": "Preço face ao dinheiro real gerado", "roic": "Retorno do capital investido: mede a qualidade do negócio/moat",
+    "roa": "Eficiência no uso dos ativos", "divy": "Rendimento em dividendos", "payout": "Sustentabilidade do dividendo", "revg": "Crescimento das vendas",
+    "profg": "Crescimento do lucro líquido", "epsg": "Crescimento do lucro por ação", "gm": "Poder de preço / vantagem competitiva", "ebitdam": "Rentabilidade operacional",
+    "pm": "Quanto da receita sobra como lucro", "nde": "Anos de EBITDA para pagar a dívida líquida", "de": "Alavancagem face aos capitais próprios"}
+SCR_ORD = {"Essencial": 0, "Importante": 1, "Secundário": 2}
+# setor: (essenciais, secundários, a evitar). O que não estiver em nenhuma lista fica "Importante".
+SCR_PRIO = {
+ "Geral": (["roic", "pfcf", "nde", "revg"], ["roa", "divy", "payout", "profg"], []),
+ "Technology": (["roic", "revg", "gm", "pfcf"], ["divy", "payout", "roa"], []),
+ "Financial Services": (["roa", "pe", "pm", "payout"], ["divy", "revg"], []),
+ "Healthcare": (["roic", "gm", "revg", "nde"], ["divy", "payout"], []),
+ "Consumer Cyclical": (["roic", "nde", "revg", "pm"], ["payout", "roa"], []),
+ "Consumer Defensive": (["roic", "divy", "payout", "pm"], ["revg", "profg"], []),
+ "Industrials": (["roic", "nde", "ebitdam", "pfcf"], ["divy", "roa"], []),
+ "Energy": (["nde", "pfcf", "roic", "ebitdam"], ["divy", "payout"], ["pe", "epsg", "profg"]),
+ "Basic Materials": (["nde", "roic", "ebitdam", "pfcf"], ["divy", "payout"], ["pe", "epsg", "profg"]),
+ "Utilities": (["nde", "divy", "payout", "pe"], ["revg", "roa"], ["pfcf", "roic"]),
+ "Real Estate": (["nde", "divy", "ebitdam", "de"], ["revg", "roa"], ["pe", "pfcf", "gm", "payout"]),
+ "Communication Services": (["roic", "nde", "pfcf", "ebitdam"], ["divy", "payout"], []),
+}
+# indicadores que a app não calcula mas existem nos screeners: (indicador, filtro, porquê)
+SCR_SEC = {
+ "Technology": [("Rule of 40 (crescimento + margem FCF)", "≥ 40", "Equilíbrio entre crescer e ser rentável"), ("SBC / receita", "≤ 10 %", "Evita lucros inflacionados por ações dadas a funcionários"), ("Caixa líquida", "> 0", "Margem de segurança num setor volátil"), ("EV/Vendas", "≤ 10 (só se ainda não tem lucro)", "Alternativa ao P/E em empresas em crescimento")],
+ "Financial Services": [("ROE", "≥ 12 %", "O indicador central de um banco/seguradora"), ("P/B (ou P/TBV)", "≤ 1,5", "Preço face ao valor contabilístico"), ("Rácio de eficiência (bancos)", "≤ 55 %", "Custos / receitas: quanto menor, melhor"), ("CET1 (bancos)", "≥ 12 %", "Solidez do capital"), ("Crédito malparado (NPL)", "≤ 2 %", "Qualidade da carteira de crédito"), ("Combined ratio (seguros)", "< 95 %", "Abaixo de 100 % = lucro de subscrição")],
+ "Healthcare": [("Margem operacional", "≥ 20 %", "Mostra se o negócio é realmente rentável"), ("I&D / receita", "10–25 %", "Alimenta o pipeline futuro"), ("Caixa / queima de caixa (biotech)", "≥ 2 anos", "Evita diluição por falta de dinheiro"), ("Exposição a patentes a expirar", "baixa", "Risco de queda abrupta de receita")],
+ "Consumer Cyclical": [("ROE", "≥ 15 %", "Retorno sobre capitais próprios"), ("Rotação de inventário", "≥ 4x (retalho)", "Stock parado = risco"), ("Vendas na mesma loja (SSS)", "> 0 %", "Crescimento orgânico"), ("Margem operacional", "≥ 8 %", "Resistência a ciclos fracos")],
+ "Consumer Defensive": [("Crescimento do dividendo 5 anos", "≥ 5 %/ano", "Mostra poder de preço"), ("Anos de aumentos consecutivos", "≥ 10", "Disciplina de gestão"), ("Payout sobre FCF", "≤ 70 %", "Mais fiável do que o payout sobre lucro"), ("Margem bruta estável (5 anos)", "variação ≤ 3 p.p.", "Marca forte")],
+ "Industrials": [("Backlog / book-to-bill", "> 1", "Encomendas a crescer mais do que as entregas"), ("Margem EBIT", "≥ 12 %", "Qualidade operacional"), ("FCF / lucro líquido", "≥ 80 %", "Lucro que vira dinheiro"), ("Cobertura de juros", "≥ 6x", "Resistência a abrandamentos")],
+ "Energy": [("EV/EBITDA", "≤ 6", "Substitui o P/E, que engana num setor cíclico"), ("FCF yield", "≥ 8 %", "Dinheiro livre face ao valor de mercado"), ("Custo de produção / breakeven", "baixo vs. petróleo atual", "Sobrevive a preços fracos"), ("Reservas / produção", "≥ 10 anos", "Longevidade do negócio")],
+ "Basic Materials": [("EV/EBITDA (média do ciclo)", "≤ 7", "P/E no pico do ciclo parece barato e não é"), ("Custo total sustentado (AISC, mineiras)", "1.º ou 2.º quartil", "Quem produz barato sobrevive"), ("Dívida líquida / EBITDA", "≤ 1,5x", "Crítico em ciclos de baixa"), ("Vida da mina / reservas", "≥ 10 anos", "Visibilidade")],
+ "Utilities": [("Cobertura de juros", "≥ 3x", "Setor muito endividado"), ("Crescimento da rate base", "≥ 5 %/ano", "Motor do lucro regulado"), ("ROE regulado", "≥ 9 %", "O que o regulador permite ganhar"), ("Crescimento do dividendo", "≥ 4 %/ano", "Ligado ao crescimento do lucro")],
+ "Real Estate": [("P/FFO (ou P/AFFO)", "≤ 15", "O P/E não serve para REITs (amortizações)"), ("Payout sobre AFFO", "≤ 85 %", "Dividendo sustentável"), ("Ocupação", "≥ 95 %", "Qualidade dos ativos"), ("LTV (dívida / valor dos ativos)", "≤ 40 %", "Alavancagem"), ("WALT (prazo médio dos contratos)", "≥ 5 anos", "Visibilidade de rendas")],
+ "Communication Services": [("Margem FCF", "≥ 15 %", "Conversão de vendas em caixa"), ("Churn / retenção de clientes", "baixo / alta", "Receita recorrente"), ("ARPU a crescer", "> 3 %/ano", "Poder de preço"), ("Dívida líquida / EBITDA", "≤ 3x", "Telecoms têm muita dívida")],
+}
+# setor: {indústria: (nota, [(indicador, filtro)])}
+SCR_IND = {
+ "Technology": {"Software": ("Margens brutas altas e receita recorrente: prioriza crescimento + margem.", [("Margem bruta", "≥ 70 %"), ("NRR (retenção líquida)", "≥ 110 %"), ("Rule of 40", "≥ 40")]),
+   "Semicondutores": ("Ciclo forte: olha para margens médias e para o capex.", [("Margem bruta", "≥ 50 %"), ("Capex / receita", "≤ 15 % (fabless)"), ("Stock / vendas", "estável")]),
+   "Hardware / Serviços de TI": ("Margens mais baixas; o que conta é o retorno do capital.", [("ROIC", "≥ 15 %"), ("Margem operacional", "≥ 12 %"), ("Recompras líquidas", "> 0")])},
+ "Financial Services": {"Bancos": ("Ignora P/FCF e dívida/EBITDA: o 'caixa' faz parte do negócio.", [("ROTCE", "≥ 12 %"), ("P/TBV", "≤ 1,5"), ("Rácio de eficiência", "≤ 55 %"), ("CET1", "≥ 12 %")]),
+   "Seguros": ("Disciplina de subscrição é tudo.", [("Combined ratio", "< 95 %"), ("ROE", "≥ 12 %"), ("P/B", "≤ 2")]),
+   "Pagamentos / Gestoras de ativos": ("Negócios leves em capital: aqui ROIC e FCF já fazem sentido.", [("Margem operacional", "≥ 35 %"), ("ROIC", "≥ 20 %"), ("Receita recorrente (comissões)", "≥ 60 %")])},
+ "Healthcare": {"Farmacêuticas": ("Procura margens altas, fluxo de caixa estável e pipeline.", [("Margem bruta", "≥ 65 %"), ("FCF yield", "≥ 4 %"), ("Cliff de patentes", "< 25 % da receita em 5 anos")]),
+   "Biotecnologia": ("Sem lucros: usa caixa e pipeline, não P/E.", [("Caixa / queima anual", "≥ 2 anos"), ("Fase clínica", "Fase 3 ou produto aprovado"), ("EV/Vendas", "≤ 8")]),
+   "Dispositivos médicos": ("Negócio recorrente, boa qualidade.", [("Margem operacional", "≥ 20 %"), ("ROIC", "≥ 12 %"), ("Crescimento orgânico", "≥ 6 %")])},
+ "Consumer Cyclical": {"Retalho / E-commerce": ("Vê a rotação e as vendas mesma loja.", [("SSS", "> 3 %"), ("Rotação inventário", "≥ 4x"), ("Margem operacional", "≥ 6 %")]),
+   "Automóvel": ("Muito cíclico e intensivo em capital.", [("ROIC", "≥ 10 %"), ("Dívida industrial líquida", "≤ 0"), ("EV/EBIT", "≤ 8")]),
+   "Luxo / Restauração / Viagens": ("Marca e margens são o diferencial.", [("Margem bruta", "≥ 60 % (luxo)"), ("ROIC", "≥ 15 %"), ("Dívida líquida / EBITDA", "≤ 2,5x")])},
+ "Energy": {"Petróleo e gás (E&P)": ("Custo de produção e dívida sobrevivem ao ciclo.", [("Breakeven", "< 45 $/barril"), ("Dívida líquida / EBITDA", "≤ 1x"), ("Retorno ao acionista (FCF)", "≥ 8 %")]),
+   "Serviços petrolíferos": ("Segue o capex dos clientes.", [("ROIC", "≥ 10 %"), ("Backlog", "a crescer"), ("Margem EBITDA", "≥ 18 %")]),
+   "Refinação / Midstream": ("Midstream vive de rendas e contratos.", [("Cobertura de distribuição", "≥ 1,4x"), ("Dívida / EBITDA", "≤ 4x"), ("Contratos take-or-pay", "≥ 80 %")])},
+ "Industrials": {"Aeroespacial e defesa": ("Visibilidade vem do backlog.", [("Backlog / receita", "≥ 2x"), ("Margem EBIT", "≥ 12 %"), ("FCF / lucro", "≥ 90 %")]),
+   "Maquinaria / Automação": ("Cíclico, valoriza qualidade.", [("ROIC", "≥ 15 %"), ("Margem EBIT", "≥ 15 %"), ("Receita de serviços/recorrente", "≥ 25 %")]),
+   "Transportes / Logística": ("Intensivo em capital.", [("Rácio operacional", "≤ 85 % (ferrovia)"), ("ROIC", "≥ 10 %"), ("Dívida / EBITDA", "≤ 2,5x")])},
+ "Consumer Defensive": {"Alimentação e bebidas": ("Marca e estabilidade.", [("Margem bruta", "≥ 40 %"), ("Crescimento dividendo", "≥ 5 %/ano"), ("Payout FCF", "≤ 70 %")]),
+   "Distribuição alimentar": ("Margens baixas, volume e rotação.", [("Margem EBIT", "≥ 3 %"), ("ROIC", "≥ 12 %"), ("SSS", "> 2 %")])},
+ "Utilities": {"Regulada (eletricidade/gás)": ("Crescimento previsível da rate base.", [("Crescimento EPS", "5–7 %"), ("Payout", "60–70 %"), ("Dívida / EBITDA", "≤ 5,5x")]),
+   "Renováveis": ("Dívida e custo de capital são o risco.", [("EBITDA contratado", "≥ 80 %"), ("Cobertura de juros", "≥ 2,5x"), ("Crescimento de capacidade", "≥ 8 %/ano")])},
+ "Real Estate": {"REITs industriais / data centers": ("Procura forte, rendas a subir.", [("Crescimento FFO/ação", "≥ 6 %"), ("Ocupação", "≥ 96 %"), ("P/AFFO", "≤ 22")]),
+   "REITs de retalho / escritórios": ("Mais risco; escolhe balanço sólido.", [("Ocupação", "≥ 93 %"), ("LTV", "≤ 40 %"), ("Yield FFO", "≥ 7 %")])},
+ "Basic Materials": {"Mineração": ("Custo baixo e dívida baixa.", [("AISC", "1.º/2.º quartil"), ("Dívida líquida / EBITDA", "≤ 1x"), ("Vida da mina", "≥ 10 anos")]),
+   "Químicos / Aço": ("Cíclicos: compara no meio do ciclo.", [("EV/EBITDA", "≤ 7"), ("ROIC", "≥ 10 %"), ("Margem EBITDA", "≥ 18 %")])},
+ "Communication Services": {"Media / Streaming / Redes sociais": ("Escala e margens.", [("Margem FCF", "≥ 15 %"), ("ARPU a crescer", "> 5 %"), ("Utilizadores ativos", "a crescer")]),
+   "Telecomunicações": ("Muita dívida, dividendos altos.", [("Dívida líquida / EBITDA", "≤ 3x"), ("Cobertura do dividendo (FCF)", "≥ 1,3x"), ("Churn", "≤ 1,2 %/mês")])},
+}
+SCR_FUNIL = [("Valor de mercado", "≥ 2 mil M$ (evita micro-caps ilíquidas)"), ("Volume médio diário", "≥ 1 M$"), ("FCF (últimos 12 meses)", "> 0 (salvo biotech/crescimento)"), ("Dívida líquida / EBITDA", "≤ 4x"), ("Receita 3 anos (CAGR)", "> 0 %"), ("Margem operacional", "positiva")]
+
+def scr_guide():
+    with st.expander("🧭 Screener: que indicadores usar para encontrar excelentes empresas", expanded=False):
+        sec_ = st.selectbox("Setor", [k for k in SCR_PRIO if k != "Geral"], key="scr_sec")
+        inds = SCR_IND.get(sec_, {}); ind_ = st.selectbox("Indústria (opcional)", ["Todo o setor"] + list(inds), key=f"scr_ind_{sec_}")
+        ess, sx, ign = SCR_PRIO.get(sec_, SCR_PRIO["Geral"]); rows = []
+        for k, l, kind in AN_M:
+            d, df_, ov = THR[k]; g, b = ov.get(sec_, df_); u = "%" if kind == "%" else "x"; s = "≤" if d == "lo" else "≥"
+            if sec_ == "Financial Services" and k in NA_FIN: tier, f1, f2 = "Não usar", "—", "—"
+            elif k in ign: tier, f1, f2 = "Não usar", "—", "—"
+            else: tier, f1, f2 = ("Essencial" if k in ess else "Secundário" if k in sx else "Importante"), f"{s} {g}{u}", f"{s} {b}{u}"
+            rows.append({"Indicador": l, "Prioridade": tier, "Filtro (excelente)": f1, "Limite mínimo": f2, "Porquê": SCR_WHY[k] + (" · distorce neste setor" if tier == "Não usar" else "")})
+        T = pd.DataFrame(rows); T["_o"] = T["Prioridade"].map(lambda x: SCR_ORD.get(x, 3)); T = T.sort_values("_o", kind="stable").drop(columns="_o")
+        st.markdown(f"**Filtros base para {sec_}** (os mesmos limites do semáforo do Analisador)")
+        st.dataframe(T, hide_index=True, width="stretch")
+        if ind_ != "Todo o setor":
+            nota, ex = inds[ind_]; st.markdown(f"**{ind_}:** {nota}"); st.dataframe(pd.DataFrame(ex, columns=["Indicador específico", "Filtro"]), hide_index=True, width="stretch")
+        st.markdown("**Indicadores extra do setor** (não calculados aqui, mas disponíveis em screeners como o Finviz ou o stockanalysis)")
+        st.dataframe(pd.DataFrame(SCR_SEC.get(sec_, []), columns=["Indicador", "Filtro", "Porquê"]), hide_index=True, width="stretch")
+        st.markdown("**Funil de qualidade e liquidez (para todos os setores)**"); st.dataframe(pd.DataFrame(SCR_FUNIL, columns=["Filtro", "Valor"]), hide_index=True, width="stretch")
+        use = T[T["Prioridade"].isin(["Essencial", "Importante"])]; txt = " | ".join(f"{a} {b}" for a, b in zip(use["Indicador"], use["Filtro (excelente)"]))
+        if ind_ != "Todo o setor": txt += " | " + " | ".join(f"{a} {b}" for a, b in inds[ind_][1])
+        st.markdown("**Texto para copiar para o teu screener**"); st.code(txt, language=None)
+        st.caption("Dica: começa só com os indicadores essenciais (3 a 4 filtros), vê quantas empresas sobram e vai apertando. Demasiados filtros dão zero resultados. Os limites são pontos de partida por setor, não recomendação de investimento.")
+
+
 with t_an:
     S.setdefault("watch", [])
+    scr_guide()
     held = [S["ymap"].get(t, t) for t in sorted({x["tk"] for x in S["tx"]}) if t not in LOOK and t not in ASSET_OVR and t not in S.get("etfextra", [])]
     if "an_sel" not in st.session_state: st.session_state["an_sel"] = [x for x in held[:3]]
     a1, a2, a3 = st.columns([3, 1, 1]); novos = a1.text_input("Adicionar outros símbolos do Yahoo (separados por vírgula)", placeholder="MSFT, KO, ASML.AS", key="an_new")
