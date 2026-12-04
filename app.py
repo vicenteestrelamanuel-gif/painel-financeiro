@@ -1142,6 +1142,68 @@ st.markdown('<div class="brand">📈 Painel Financeiro</div>', unsafe_allow_html
 top = st.container()
 t1, t_rad, t_an, t_day, t_div, t_cal, t2, t3 = st.tabs(["Portfólio", "Radar", "Analisador", "Resumo do dia", "Dividendos", "Calendário", "Transações", "Despesas"])
 
+
+# ---- diversificação por pie: setor, indústria, país e moeda
+_SEM = ("Sem dados", "Não detalhado (resto do ETF)")
+
+def _div_eff(s):
+    """Nº efetivo de categorias (1/Σw²): 1 = tudo numa só; quanto maior, mais diversificado."""
+    s = s[[i for i in s.index if i not in _SEM]]
+    return float(1 / ((s / s.sum()) ** 2).sum()) if len(s) and s.sum() > 0 else float("nan")
+
+def _div_pie(sub, F, LT):
+    L, meta = exposure_lines(sub, F, LT); out = {}
+    for _lab, key, _c in DIMS:
+        s = aggregate(L, meta, key, True); out[key] = s[s > 1e-9].sort_values(ascending=False)
+    return out, L
+
+def pie_diversif(dfa):
+    st.subheader("🧩 Diversificação por pie")
+    pies = [p for p in S["pies"] if p in set(dfa["Pie"])]
+    c1, c2 = st.columns([3, 2]); pie = c1.selectbox("Pie", pies, key="dv_pie")
+    only = c2.checkbox("Só ações (ignorar ETFs e ouro)", value=False, key="dv_stk")
+    with st.spinner("A recolher setor, indústria, país e moeda (a primeira vez demora)..."):
+        F = _manual(fund_all(tuple(sorted({S["ymap"].get(t, t) for t in dfa["Ativo"]}))))
+        etfs = [t for t in dfa["Ativo"].unique() if isetf(t, F.get(S["ymap"].get(t, t)))]
+        LT = {} if only else {tk: lt for tk in etfs for lt in [lookthrough(tk)] if lt}
+    excl = (etfs + list(ASSET_OVR)) if only else []
+    pie_sub = lambda p: (lambda d: d[~d["Ativo"].isin(excl)])(dfa[dfa["Pie"] == p])
+    sub = pie_sub(pie)
+    if sub.empty: st.info("Esta pie não tem ações (só ETFs/ouro). Desmarca 'Só ações' para ver a composição dos ETFs."); return
+    R, L = _div_pie(sub, F, LT)
+    # cartões: nº efetivo e maior categoria de cada dimensão
+    k = st.columns(4)
+    for c_, (lab, key, col) in zip(k, DIMS):
+        s = R[key]; real = s[[i for i in s.index if i not in _SEM]]; e = _div_eff(s)
+        top = f"maior: {real.index[0]} {real.iloc[0] / s.sum() * 100:.0f} %" if len(real) else "sem dados"
+        c_.markdown(card(lab, "—" if e != e else f"{e:.1f} efetivos", f'<span class="chip nt">{top}</span>', col), unsafe_allow_html=True)
+    nd = max([R[key].get("Sem dados", 0) / R[key].sum() for _, key, _ in DIMS if R[key].sum() > 0] or [0])
+    if nd > 0.05: st.caption(f"⚠️ Até {nd * 100:.0f} % do valor desta pie não tem dados de setor/país (o Yahoo não respondeu). Carrega em 🔄 Preços e tenta de novo; podes também corrigir à mão em `fundman`.")
+    # gráficos 2x2
+    for i in range(0, 4, 2):
+        for c_, (lab, key, col) in zip(st.columns(2), DIMS[i:i + 2]):
+            s = R[key]; p_ = (s / s.sum() * 100) if s.sum() else s
+            if len(p_) > 10: p_ = pd.concat([p_.head(9), pd.Series({f"Outros ({len(p_) - 9})": p_.iloc[9:].sum()})])
+            fg = go.Figure(go.Bar(x=p_.values, y=list(p_.index), orientation="h", marker_color=col, text=[f"{v:.1f} %" for v in p_.values], textposition="outside"))
+            fg.update_yaxes(autorange="reversed"); fg.update_xaxes(ticksuffix=" %", range=[0, max(p_.max() * 1.2, 10)] if len(p_) else None)
+            c_.plotly_chart(fg.update_layout(title=f"{lab} · {pie}", height=max(240, 34 * len(p_) + 80), margin=dict(t=46, b=10, l=10, r=30), paper_bgcolor="rgba(0,0,0,0)", showlegend=False), width="stretch", key=f"dv_{key}_{pie}_{int(only)}")
+    with st.expander("Detalhe por posição"):
+        T = pd.DataFrame(L)[["Holding", "Via", "v", "sector", "industry", "country", "currency"]].rename(columns={"v": "Valor €", "sector": "Setor", "industry": "Indústria", "country": "País", "currency": "Moeda"})
+        T.insert(3, "% da pie", T["Valor €"] / T["Valor €"].sum() * 100); st.dataframe(T.sort_values("Valor €", ascending=False).style.format({"Valor €": "{:.2f}", "% da pie": "{:.1f}"}, na_rep="—"), hide_index=True, width="stretch")
+    with st.expander("Comparar todas as pies"):
+        rows = []
+        for p in pies:
+            sb = pie_sub(p)
+            if sb.empty: continue
+            r_, _ = _div_pie(sb, F, LT); row = {"Pie": p, "Posições": len(sb)}
+            for lab, key, _c in DIMS:
+                s = r_[key]; real = s[[i for i in s.index if i not in _SEM]]
+                row[f"{lab} (efetivos)"] = _div_eff(s); row[f"{lab}: maior"] = f"{real.index[0]} {real.iloc[0] / s.sum() * 100:.0f} %" if len(real) else "—"
+            rows.append(row)
+        if rows: st.dataframe(pd.DataFrame(rows).style.format({f"{l} (efetivos)": "{:.1f}" for l, _, _ in DIMS}, na_rep="—"), hide_index=True, width="stretch")
+    st.caption("'Efetivos' = 1 ÷ soma dos pesos ao quadrado: uma pie com 10 setores iguais tem 10 efetivos; com 90 % num setor tem cerca de 1,2. Pesos pelo valor atual em €. Com ETFs incluídos, as suas holdings entram com o setor/país do ficheiro do ETF (nas holdings dos ETFs a indústria só tem o nível do setor). Dados do Yahoo/stockanalysis: podem estar atrasados. Não é aconselhamento financeiro.")
+
+
 # ================= PORTFÓLIO =================
 with t1:
     dfa = positions("pie")
@@ -1223,7 +1285,7 @@ with t1:
                 cols = st.columns(3)
                 for i, tk in enumerate(tks):
                     with cols[i % 3]: show_tl([t for t in S["tx"] if t["tk"] == tk], tk, f"tl_{tk}")
-
+    if not dfa.empty: pie_diversif(dfa)
 # ================= TRANSAÇÕES =================
 with t2:
     @st.dialog("➕ Nova transação", width="large")
