@@ -2159,10 +2159,10 @@ if aba == "Planeador":
             # usado pelo restante portefólio. Não alteram a distribuição global por pie.
             S.setdefault("plan_pesos_internos", {})
             config_interna = {}
-            pies_acoes = [p for p in ("Quantum", "Alone Stocks") if p in pies_p]
+            pies_acoes = [p for p in ("Quantum", "Alone Stocks", "ETFs") if p in pies_p]
             if pies_acoes:
-                st.markdown("**Distribuição dentro das pies de ações**")
-                st.caption("Esta configuração só determina como dividir o montante já atribuído a Quantum e Alone Stocks. Não altera o valor destinado a cada pie.")
+                st.markdown("**Distribuição dentro das pies de ações e ETFs**")
+                st.caption("Esta configuração só determina como dividir o montante já atribuído a cada pie. Não altera os valores destinados globalmente às pies.")
                 for p in pies_acoes:
                     sub_p = dfa[dfa["Pie"] == p].sort_values("Ativo")
                     ativos_p = sub_p["Ativo"].astype(str).tolist()
@@ -2174,10 +2174,10 @@ if aba == "Planeador":
                         if modo == "Pesos iguais":
                             pesos_p = {a: 100.0 / len(ativos_p) for a in ativos_p} if ativos_p else {}
                             if ativos_p:
-                                st.caption(f"Cada uma das {len(ativos_p)} ações recebe {num(100.0 / len(ativos_p), 2)} % do montante atribuído à pie.")
+                                st.caption(f"Cada um dos {len(ativos_p)} ativos recebe {num(100.0 / len(ativos_p), 2)} % do montante atribuído à pie.")
                             config_interna[p] = {"modo": modo, "pesos": pesos_p, "valido": True}
                         else:
-                            st.caption("Define uma percentagem positiva para cada ação. A soma tem de ser exatamente 100 % (com tolerância de 0,01 p.p.).")
+                            st.caption("Define uma percentagem positiva para cada ativo. A soma tem de ser exatamente 100 % (com tolerância de 0,01 p.p.).")
                             pesos_p = {}
                             cols_p = st.columns(min(3, max(1, len(ativos_p))))
                             for i_a, ativo in enumerate(ativos_p):
