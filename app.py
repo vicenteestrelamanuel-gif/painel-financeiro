@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from itertools import groupby
 import concurrent.futures as cf
 import time
+import assistente
 
 st.set_page_config(page_title="Painel Financeiro", page_icon="📈", layout="wide")
 if "dark" not in st.session_state: st.session_state["dark"] = st.query_params.get("tema") == "escuro"  # o tema guarda-se no endereço (?tema=escuro)
@@ -1140,7 +1141,7 @@ def parse_csv(f):
 
 st.markdown('<div class="brand">📈 Painel Financeiro</div>', unsafe_allow_html=True)
 top = st.container()
-t1, t_rad, t_an, t_day, t_div, t_cal, t2, t3 = st.tabs(["Portfólio", "Radar", "Analisador", "Resumo do dia", "Dividendos", "Calendário", "Transações", "Despesas"])
+t1, t_rad, t_an, t_day, t_div, t_cal, t2, t3, t_as = st.tabs(["Portfólio", "Radar", "Analisador", "Resumo do dia", "Dividendos", "Calendário", "Transações", "Despesas", "Assistente"])
 
 
 # ---- diversificação por pie: setor, indústria, país e moeda
@@ -2041,6 +2042,12 @@ with t_an:
                 st.markdown(f"**Sensibilidade** (valor intrínseco por ação em {cur}; 🟢 compra com margem · 🟡 justo · 🔴 caro)"); st.dataframe(styler_map(Sx.style.format("{:.2f}", na_rep="—"), col_fn, list(Sx.columns)), width="stretch")
                 if sc_ is not None: st.markdown(f"**Conclusão:** qualidade {'alta' if sc_ >= 70 else 'média' if sc_ >= 45 else 'fraca'} ({sc_:.0f}/100) e valorização {'atrativa' if cls == UP else 'razoável' if cls == '#F59E0B' else 'cara'} segundo o DCF. " + ("Boa combinação: empresa sólida a preço com margem de segurança." if sc_ >= 70 and cls == UP else "Empresa de qualidade, mas o preço já reflete isso: pode valer a pena esperar por um preço melhor." if sc_ >= 70 else "Preço atrativo, mas a qualidade é só média/fraca: confirma se o desconto não é uma armadilha (value trap)." if cls == UP else "Sem sinal claro de compra com estes pressupostos."))
                 st.caption(f"Método: FCF projetado 10 anos (crescimento por fases), descontado ao WACC, mais valor terminal de Gordon; menos dívida líquida, a dividir pelas ações. Pagamentos a meio do ano e interesses minoritários não são considerados. Montantes das demonstrações em {fc}, convertidos para {cur}. O resultado depende muito dos pressupostos (vê a tabela de sensibilidade). Não é aconselhamento financeiro.")
+
+with t_as:
+    assistente.render(dict(S=S, save=save, has=has, num=num, positions=positions, rate_of=rate_of, hist_full=hist_full,
+        fund_all=fund_all, _manual=_manual, isetf=isetf, lookthrough=lookthrough, exposure_lines=exposure_lines,
+        aggregate=aggregate, day_changes=day_changes))
+
 
 with top:
     b1, b2, b7, b3, b4, b5, b6, _ = st.columns([1.1, 1.3, 1.4, 0.9, 1.5, 2.0, 1.4, 0.2]); b6.toggle("🌙 Tema escuro", key="dark", on_change=lambda: st.query_params.update({"tema": "escuro" if st.session_state["dark"] else "claro"})); b4.toggle("Pré/pós-mercado", value=True, key="ext_on"); b5.toggle("Custo ao câmbio da compra", value=True, key="cost_hist")
