@@ -2153,23 +2153,83 @@ if aba == "Planeador":
             st.dataframe(T.style.format({"Atual €": "{:.2f}", "Atual %": "{:.1f}", "Alvo %": "{:.1f}", "Desvio p.p.": "{:+.1f}", "Comprar €": "{:.2f}", "Depois %": "{:.1f}"}), width="stretch")
             if por_investir > 0.005:
                 st.warning(f"Montante que fica por investir: **{num(por_investir)} €** (não há outras pies elegíveis para receber este valor).")
+
+            # ---------- 2) DISTRIBUIÇÃO INTERNA DAS PIES DE AÇÕES ----------
+            # Estas definições são guardadas no mesmo estado persistente (Turso/state.json)
+            # usado pelo restante portefólio. Não alteram a distribuição global por pie.
+            S.setdefault("plan_pesos_internos", {})
+            config_interna = {}
+            pies_acoes = [p for p in ("Quantum", "Alone Stocks") if p in pies_p]
+            if pies_acoes:
+                st.markdown("**Distribuição dentro das pies de ações**")
+                st.caption("Esta configuração só determina como dividir o montante já atribuído a Quantum e Alone Stocks. Não altera o valor destinado a cada pie.")
+                for p in pies_acoes:
+                    sub_p = dfa[dfa["Pie"] == p].sort_values("Ativo")
+                    ativos_p = sub_p["Ativo"].astype(str).tolist()
+                    guardada = S["plan_pesos_internos"].get(p, {})
+                    modo_guardado = guardada.get("modo", "Pesos iguais")
+                    pesos_guardados = guardada.get("pesos", {})
+                    with st.expander(f"⚖️ {p}", expanded=False):
+                        modo = st.radio("Método de distribuição", ["Pesos iguais", "Pesos personalizados"], index=0 if modo_guardado == "Pesos iguais" else 1, horizontal=True, key=f"plan_modo_{p}")
+                        if modo == "Pesos iguais":
+                            pesos_p = {a: 100.0 / len(ativos_p) for a in ativos_p} if ativos_p else {}
+                            if ativos_p:
+                                st.caption(f"Cada uma das {len(ativos_p)} ações recebe {num(100.0 / len(ativos_p), 2)} % do montante atribuído à pie.")
+                            config_interna[p] = {"modo": modo, "pesos": pesos_p, "valido": True}
+                        else:
+                            st.caption("Define uma percentagem positiva para cada ação. A soma tem de ser exatamente 100 % (com tolerância de 0,01 p.p.).")
+                            pesos_p = {}
+                            cols_p = st.columns(min(3, max(1, len(ativos_p))))
+                            for i_a, ativo in enumerate(ativos_p):
+                                default_peso = float(pesos_guardados.get(ativo, 100.0 / len(ativos_p) if ativos_p else 0.0))
+                                pesos_p[ativo] = cols_p[i_a % len(cols_p)].number_input(f"{ativo} (%)", min_value=0.01, max_value=100.0, value=min(100.0, max(0.01, default_peso)), step=1.0, key=f"plan_peso_{p}_{ativo}")
+                            soma_pesos = float(sum(pesos_p.values()))
+                            positivos = all(float(x) > 0 for x in pesos_p.values())
+                            valido_pesos = positivos and abs(soma_pesos - 100.0) <= 0.01
+                            st.caption(f"Soma das percentagens: **{num(soma_pesos, 2)} %**")
+                            if not positivos:
+                                st.error("Todos os pesos têm de ser positivos.")
+                            elif not valido_pesos:
+                                st.warning("A soma dos pesos tem de ser 100 %.")
+                            else:
+                                st.success("Pesos válidos.")
+                            config_interna[p] = {"modo": modo, "pesos": pesos_p, "valido": valido_pesos}
+                        if st.button(f"💾 Guardar configuração — {p}", key=f"plan_guardar_pesos_{p}", disabled=(modo == "Pesos personalizados" and not config_interna[p]["valido"])):
+                            S["plan_pesos_internos"][p] = {"modo": modo, "pesos": {a: float(x) for a, x in config_interna[p]["pesos"].items()}}
+                            save()
+                            st.success(f"Configuração de {p} guardada.")
+
             rows = []
-            for p in pies_p:
-                add = float(compra[p])
-                if add < 0.005: continue
-                sub = dfa[dfa["Pie"] == p]
-                v = sub["Valor €"].to_numpy(float)
-                if p == "Daily Dividend":
-                    rows.append({"Pie": p, "Ativo": "Pie inteira", "Comprar €": add, "Qtd aprox.": np.nan, "Peso atual na pie %": 100.0})
-                    continue
-                eq = (v.sum() + add) / len(v); nd = np.maximum(eq - v, 0.0)
-                sh = nd / nd.sum() * add if nd.sum() > 0 else np.full(len(v), add / len(v))
-                for (_, r_), x in zip(sub.iterrows(), sh):
-                    if x >= 0.01: rows.append({"Pie": p, "Ativo": r_["Ativo"], "Comprar €": x, "Qtd aprox.": x / (r_["Valor €"] / r_["Qtd"]) if r_["Qtd"] else np.nan, "Peso atual na pie %": r_["Valor €"] / v.sum() * 100})
+            configuracao_valida = all(c["valido"] for c in config_interna.values())
+            if not configuracao_valida:
+                st.info("Corrige os pesos personalizados para gerar a sugestão completa de compras.")
+            else:
+                for p in pies_p:
+                    add = float(compra[p])
+                    if add < 0.005: continue
+                    sub = dfa[dfa["Pie"] == p]
+                    v = sub["Valor €"].to_numpy(float)
+                    if p == "Daily Dividend":
+                        rows.append({"Pie": p, "Ativo": "Pie inteira", "Montante destinado à pie €": add, "Peso do ativo na pie %": 100.0, "Comprar €": add, "Qtd aprox.": np.nan})
+                        continue
+                    if p in config_interna:
+                        pesos_p = config_interna[p]["pesos"]
+                        soma_pesos = float(sum(pesos_p.values()))
+                        for _, r_ in sub.iterrows():
+                            peso_ativo = float(pesos_p.get(str(r_["Ativo"]), 0.0))
+                            x = add * peso_ativo / soma_pesos if soma_pesos > 0 else 0.0
+                            rows.append({"Pie": p, "Ativo": r_["Ativo"], "Montante destinado à pie €": add, "Peso do ativo na pie %": peso_ativo, "Comprar €": x, "Qtd aprox.": x / (r_["Valor €"] / r_["Qtd"]) if r_["Qtd"] else np.nan})
+                    else:
+                        # Mantém a regra anterior nas restantes pies: reforçar posições abaixo do peso igual.
+                        eq = (v.sum() + add) / len(v); nd = np.maximum(eq - v, 0.0)
+                        sh = nd / nd.sum() * add if nd.sum() > 0 else np.full(len(v), add / len(v))
+                        for (_, r_), x in zip(sub.iterrows(), sh):
+                            if x >= 0.01:
+                                rows.append({"Pie": p, "Ativo": r_["Ativo"], "Montante destinado à pie €": add, "Peso do ativo na pie %": r_["Valor €"] / v.sum() * 100 if v.sum() else 0.0, "Comprar €": x, "Qtd aprox.": x / (r_["Valor €"] / r_["Qtd"]) if r_["Qtd"] else np.nan})
             if rows:
-                st.markdown("**Sugestão por ativo** (dentro de cada pie, o dinheiro vai para as posições mais abaixo do peso igual)")
+                st.markdown("**Sugestão por ativo**")
                 R = pd.DataFrame(rows).sort_values(["Pie", "Comprar €"], ascending=[True, False])
-                st.dataframe(R.style.format({"Comprar €": "{:.2f}", "Qtd aprox.": "{:.4f}", "Peso atual na pie %": "{:.1f}"}), hide_index=True, width="stretch")
+                st.dataframe(R.style.format({"Montante destinado à pie €": "{:.2f}", "Peso do ativo na pie %": "{:.2f}", "Comprar €": "{:.2f}", "Qtd aprox.": "{:.4f}"}), hide_index=True, width="stretch")
                 st.download_button("⬇️ Descarregar sugestão (CSV)", R.to_csv(index=False).encode("utf-8"), file_name=f"aporte_{dt.date.today()}.csv", mime="text/csv")
 
         # ---------- 2) SIMULADOR DE FUTURO ----------
